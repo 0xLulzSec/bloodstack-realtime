@@ -3,9 +3,78 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## Unreleased
+## [Unreleased]
+
+## [0.1.0] - 2026-12-31
 
 ### Security
+
+- Differential review r11 (residual, auth/origin lane): the WS
+  upgrade and SSE request-head validators now refuse body-framing
+  headers — a nonzero or duplicate `Content-Length`, any
+  `Transfer-Encoding`, and any `Expect` — since both GETs are
+  bodyless and framing bytes after the blank line are a request
+  body to one parser and WebSocket frames / a smuggled pipelined
+  request to another (request-smuggling desync on a cookie-bearing
+  connection); a single canonical `Content-Length: 0` stays
+  accepted. An HTAB in the request target is refused on both
+  transports (a request-line separator to some parsers, exempted
+  from the head control check for header OWS), and the SSE head
+  refuses a `Connection` header naming the Upgrade token (half an
+  upgrade is the same upgrade-confusion shape as the already-
+  refused `Upgrade` header; duplicate `Connection` is critical
+  there too). 2 negative tests (150 total).
+
+- Differential review r11 (continued, auth/origin lane):
+  duplicate suppression is keyed per (tenant, user), not per user
+  alone — a same-named user in another tenant (even under
+  `require_tenant_scoped_principals`) could burn and probe for a
+  tenant's predictable sequential `correlation_id`s ("msg-1") and
+  refuse its legitimate sends as duplicates. The WS upgrade and
+  SSE request-head validators now also refuse dot-segment and
+  percent-encoded-separator/dot request paths
+  (`/public/../private`, `/public/%2e%2e/private`,
+  `/events/%2fadmin`, `/events/%5cadmin`, `/..;x`, encoded NUL),
+  which some stacks decode before routing and others only after
+  an authz path-prefix check; ordinary percent-encoding, dotted
+  names, and such sequences inside the query string stay
+  accepted. 2 negative tests (152 total).
+
+- Differential review r10 (residual): the public pre-check
+  predicates (`principal_can_join/subscribe/publish/send/broadcast`)
+  now gate scope grammar exactly as connect does — a malformed
+  scope authorizes nobody there either. Previously a dotted/colon
+  tenant's bound spelling (`send:acme.evil:budi`,
+  `send:acme:evil:budi`, refused at connect because the tenant
+  prefix must be one segment) still read as a grant in
+  `principal_can_send` since it string-equals `<tenant>:<user>`,
+  `join:chat:` authorized joining `chat:`, and `send:*` authorized
+  an empty/invalid target user; the bare `send:<user>` form for a
+  dotted tenant still works. `SseParser` idle deadline is pinned
+  as not empty-buffer-only: silence holding a partial block is
+  reaped by the earlier of the idle/partial deadlines, arming via
+  `expire_idle` ends legacy clockless use (mixing fails closed),
+  and a regressed `expire_idle` after an `expire_partial` probe
+  arms at the clamped high-water clock. 2 negative tests
+  (148 total).
+
+- Differential review r9 (residual): a tenant-bound
+  `send:<tenant>:<user>` grant naming a tenant other than the
+  principal's own (or any tenant for an untenanted principal) is
+  refused at connect/resume — it could never authorize a DM
+  (both the named tenant and the target bind to the sender's
+  tenant) yet read as a cross-tenant DM grant, the same dead-grant
+  class as the r8 wildcard lookalikes; `send:*` stays the one
+  explicit cross-tenant spelling in non-strict mode. `SseParser`
+  idle clock now arms at the first presented clock (chunk, empty
+  tick, or `expire_idle` check), so a peer silent from connect —
+  which previously never started the idle deadline and could
+  never be reaped by `expire_idle` — is bounded from connect time
+  once the transport presents it; later empty ticks and expiry
+  checks still do not count as activity, and `expire_partial`
+  deliberately does not arm (a partial-deadline probe must not
+  stamp activity and break a clockless stream). 2 negative tests
+  (146 total).
 
 - Differential review r8 (residual): `send:` scope grammar is
   exactly `send:*` / `send:<user>` / `send:<tenant>:<user>`.
@@ -40,8 +109,9 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   Token-bucket refill (client, ack, connect) saturates at capacity
   without computing an overflowing `elapsed * rate`, and
   revocation-TTL / heartbeat / SSE partial deadlines saturate at
-  u64::MAX instead of wrapping. `ci-smoke.sh` now runs in CI so
-  example/quick-start output drift fails the build.
+  u64::MAX instead of wrapping. `ci-smoke.sh` covers
+  example/quick-start output drift locally; the remote CI
+  workflow runs `blood check` and `blood test` only.
 
 - Differential review r7 (residual): the remaining user-only
   views/actions — `disconnect_user`, `presence_of`,
@@ -274,8 +344,6 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
-
-## [0.1.0] - 2026-12-31
 
 ### Added
 
