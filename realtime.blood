@@ -353,6 +353,13 @@ fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
         }
         i = i + 1
     }
+    // A session id carrying invisible/bidi Unicode can alias another
+    // session in logs and admin tooling while staying a distinct key
+    // here (and vice versa); refuse the same spoofing codepoints as
+    // for user ids.
+    if rt_has_spoof_unicode(p.session_id) {
+        return .Err("invalid session id")
+    }
     if p.scopes.len() > 64 { return .Err("too many scopes") }
     for scope in p.scopes {
         if !valid_scope(scope) { return .Err("invalid scope: ${scope}") }
@@ -859,11 +866,74 @@ pub fn valid_name(s: str) -> bool {
     true
 }
 
+// Invisible / direction-changing Unicode that makes one identity
+// display as another: zero-width and word-joiner characters, bidi
+// embeddings/overrides/isolates and marks, line/paragraph separators,
+// soft hyphen, BOM, and the C1 control range. Legitimate non-ASCII
+// names (accents, CJK, emoji) are unaffected; only the spoofing
+// codepoints are refused. Invalid UTF-8 sequences count as spoofing.
+fn rt_has_spoof_unicode(s: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i).to_u64()
+        if b < 128 {
+            i = i + 1
+            continue
+        }
+        let cp: u64 = 0
+        let width: u64 = 0
+        if b >= 194 && b < 224 && i + 1 < s.len() {
+            cp = (b & 31) * 64 + (s.byte(i + 1).to_u64() & 63)
+            width = 2
+        } else if b >= 224 && b < 240 && i + 2 < s.len() {
+            cp = (b & 15) * 4096 + (s.byte(i + 1).to_u64() & 63) * 64
+                + (s.byte(i + 2).to_u64() & 63)
+            width = 3
+        } else if b >= 240 && b < 245 && i + 3 < s.len() {
+            cp = (b & 7) * 262144 + (s.byte(i + 1).to_u64() & 63) * 4096
+                + (s.byte(i + 2).to_u64() & 63) * 64
+                + (s.byte(i + 3).to_u64() & 63)
+            width = 4
+        } else {
+            return true
+        }
+        if (cp >= 128 && cp <= 159) || cp == 173 || cp == 1564
+            || cp == 6158 || (cp >= 8203 && cp <= 8207)
+            || cp == 8232 || cp == 8233
+            || (cp >= 8234 && cp <= 8238)
+            || (cp >= 8288 && cp <= 8292)
+            || (cp >= 8294 && cp <= 8297) || cp == 65279 {
+            return true
+        }
+        i = i + width
+    }
+    false
+}
+
+// Unicode spaces at either edge display as padding: "ana" with a
+// leading NBSP / ideographic space is a distinct-but-identical user.
+fn rt_unicode_space_edge(s: str) -> bool {
+    let spaces = [
+        "\u{a0}", "\u{1680}", "\u{2000}", "\u{2001}", "\u{2002}",
+        "\u{2003}", "\u{2004}", "\u{2005}", "\u{2006}", "\u{2007}",
+        "\u{2008}", "\u{2009}", "\u{200a}", "\u{202f}", "\u{205f}",
+        "\u{3000}",
+    ]
+    for sp in spaces {
+        if s.starts_with(sp) || s.ends_with(sp) { return true }
+    }
+    false
+}
+
 fn rt_valid_user(s: str) -> bool {
     if s.is_empty() || s.len() > 128 { return false }
     // No leading/trailing whitespace: "admin " must not display as
     // the distinct-but-identical-looking user "admin".
     if s.byte(0) <= 32 || s.byte(s.len() - 1) <= 32 { return false }
+    if rt_unicode_space_edge(s) || rt_has_spoof_unicode(s) {
+        return false
+    }
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
@@ -1986,6 +2056,45 @@ pub fn Hub.connect(mut h: Hub, p: Principal, now_ms: u64) -> Result<u64, str> {
     if h.is_revoked(p.session_id) {
         return .Err("session revoked")
     }
+    // A session id is bound to one (user, tenant): the same id live
+    // under a different principal would let either side's
+    // revoke_session kill both, and the later disconnect's resume
+    // snapshot would evict the earlier one's (one snapshot per
+    // session). Same-principal multi-device reuse stays allowed.
+    let same_session = h.session_pos.lookup(p.session_id.clone())
+        ?? Vec.new<u64>()
+    for other_id in same_session {
+        let oi = h.conn_index(other_id)
+        if oi < 0 { continue }
+        let other = h.conns[oi.to_u64()]
+        if other.forgotten { continue }
+        if other.user != p.user || other.tenant != p.tenant {
+            return .Err(
+                "session id already bound to another principal",
+            )
+        }
+    }
+    // The same binding against a pending resume snapshot: a fresh
+    // connect must not squat a session whose snapshot belongs to
+    // someone else and then evict it on disconnect. (Hub.resume
+    // consumes its snapshot before connecting, so resume is
+    // unaffected.)
+    let pending = h.resume_by_session.lookup(p.session_id.clone())
+    match pending {
+        .Some(at) => {
+            if at < h.resume_sessions.len() {
+                let snap = h.resume_sessions[at]
+                if !snap.gone
+                    && (snap.user != p.user
+                        || snap.tenant != p.tenant) {
+                    return .Err(
+                        "session id already bound to another principal",
+                    )
+                }
+            }
+        },
+        .None => {},
+    }
     // Closed slow-consumer records count against the limit until the
     // caller disconnects them or sweep prunes them: cut_off churn
     // cannot accumulate records past max_connections.
@@ -2227,11 +2336,42 @@ fn rt_sha256_hex(text: str) -> str {
 // give the token to the client over the authenticated transport and
 // have it present the token (plus its last seen envelope id) on
 // reconnect. Without an issued token, disconnect is final.
+// Caller-entropy sanity: 16..1024 bytes with at least 8 distinct
+// byte values. This cannot prove the bytes came from a CSPRNG, but
+// it refuses the failure shapes that silently mint guessable tokens
+// ("aaaaaaaaaaaaaaaa", a timestamp padded with zeros) and bounds the
+// hashing input a fat-fingered caller can hand in. A real CSPRNG
+// draw of 16+ bytes essentially never has fewer than 8 distinct
+// values.
+fn rt_resume_entropy_error(entropy: str) -> str {
+    if entropy.len() < 16 {
+        return "resume entropy must be at least 16 bytes"
+    }
+    if entropy.len() > 1024 {
+        return "resume entropy must be at most 1024 bytes"
+    }
+    let seen = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= entropy.len() { break }
+        let b = entropy.byte(i)
+        let known = false
+        for x in seen {
+            if x == b { known = true }
+        }
+        if !known { seen.push(b) }
+        i = i + 1
+    }
+    if seen.len() < 8 {
+        return "resume entropy has too little diversity; use CSPRNG bytes"
+    }
+    ""
+}
+
 pub fn Hub.issue_resume_token(mut h: Hub, id: u64, entropy: str, now_ms: u64) -> Result<str, str> {
     let now_ms = h.guard_now(now_ms)
-    if entropy.len() < 16 {
-        return .Err("resume entropy must be at least 16 bytes")
-    }
+    let entropy_err = rt_resume_entropy_error(entropy)
+    if !entropy_err.is_empty() { return .Err(entropy_err) }
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
     h.resume_counter = h.resume_counter + 1
@@ -2332,9 +2472,21 @@ priv fn Hub.snapshot_resume(mut h: Hub, c: ConnState, now_ms: u64) {
         truncated = true
     }
     // One snapshot per session: a newer disconnect replaces the old.
+    // Defense in depth behind the connect-time session binding: a
+    // snapshot owned by a different (user, tenant) is never evicted
+    // by this disconnect — the new snapshot is dropped instead.
     let prior = h.resume_by_session.lookup(c.session_id)
     match prior {
-        .Some(at) => h.resume_forget(at),
+        .Some(at) => {
+            if at < h.resume_sessions.len() {
+                let old = h.resume_sessions[at]
+                if !old.gone
+                    && (old.user != c.user || old.tenant != c.tenant) {
+                    return
+                }
+            }
+            h.resume_forget(at)
+        },
         .None => {},
     }
     let at = h.resume_sessions.len()
@@ -2463,9 +2615,8 @@ pub fn Hub.resume(mut h: Hub, p: Principal, token: str, last_seen_id: u64, entro
     // Entropy is minted by the caller, never presented by the client,
     // so refusing short entropy before touching the token leaks
     // nothing and does not burn a legitimate token on a caller bug.
-    if entropy.len() < 16 {
-        return .Err("resume entropy must be at least 16 bytes")
-    }
+    let entropy_err = rt_resume_entropy_error(entropy)
+    if !entropy_err.is_empty() { return .Err(entropy_err) }
     // Oracle resistance: every failure that a token/principal
     // presentation can trigger — missing, unknown, expired-grace,
     // reused, wrong user/session/tenant, invalid/expired principal,
@@ -3331,15 +3482,16 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
         return
     }
     // Hub-wide budget: per-connection caps alone still allow
-    // max_connections x outbox_max_bytes of queued memory. When the
-    // global budget is exhausted the envelope is dropped and counted
-    // for this target; other connections keep what they hold.
-    if h.queued_bytes_total + size > h.cfg.global_outbox_max_bytes {
-        d.dropped = d.dropped + 1
-        h.dropped_total = h.dropped_total + 1
-        return
-    }
-    if fits {
+    // max_connections x outbox_max_bytes of queued memory. The
+    // budget is checked per policy below, not as a blanket pre-drop:
+    // CoalesceLatest replacement and DropOldest eviction free this
+    // connection's own queued bytes, so a net-zero/negative change
+    // must still go through when other connections filled the
+    // budget — otherwise one tenant's backlog freezes everyone
+    // else's typing/presence stream and latest-wins queue.
+    if fits
+        && h.queued_bytes_total + size
+            <= h.cfg.global_outbox_max_bytes {
         c.outbox.push(e.clone())
         c.outbox_bytes = c.outbox_bytes + size
         h.conns[idx.to_u64()] = c
@@ -3366,11 +3518,27 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
                 && q.stream_id == e.stream_id {
                 let old_size = envelope_size(q)
                 if c.outbox_bytes + c.inflight_bytes - old_size + size
-                    <= max_bytes {
+                        <= max_bytes
+                    && h.queued_bytes_total - old_size + size
+                        <= h.cfg.global_outbox_max_bytes {
                     c.outbox_bytes = c.outbox_bytes - old_size + size
                     h.queued_bytes_total = h.queued_bytes_total
                         - old_size + size
-                    c.outbox[i] = e.clone()
+                    // Move to the tail, not replace in place: the
+                    // new envelope has the highest id in the outbox,
+                    // and delivering it ahead of older queued
+                    // envelopes breaks id order — a client acking
+                    // through it (or resuming past it) would skip
+                    // the intermediates for good.
+                    let kept = Vec.new<Envelope>()
+                    let j: u64 = 0
+                    loop {
+                        if j >= c.outbox.len() { break }
+                        if j != i { kept.push(c.outbox[j].clone()) }
+                        j = j + 1
+                    }
+                    kept.push(e.clone())
+                    c.outbox = kept
                     h.conns[idx.to_u64()] = c
                     d.coalesced = d.coalesced + 1
                     h.coalesced_total = h.coalesced_total + 1
@@ -3386,13 +3554,45 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
     if h.cfg.policy is .DropOldest && size <= max_bytes
         && c.inflight.len() < max_msgs
         && c.inflight_bytes + size <= max_bytes {
+        // Simulate the eviction first: if evicting this connection's
+        // whole queue still cannot fit the envelope under the
+        // hub-wide budget (other connections hold it), drop the new
+        // envelope without evicting anything — the old queue is
+        // worth more than a replacement that cannot land.
+        let sim_count = c.outbox.len()
+        let sim_bytes = c.outbox_bytes
+        let sim_global = h.queued_bytes_total
+        let sim_i: u64 = 0
+        loop {
+            if sim_count + c.inflight.len() < max_msgs
+                && sim_bytes + c.inflight_bytes + size <= max_bytes
+                && sim_global + size
+                    <= h.cfg.global_outbox_max_bytes {
+                break
+            }
+            if sim_i >= c.outbox.len() { break }
+            let evicted_size = envelope_size(c.outbox[sim_i])
+            sim_count = sim_count - 1
+            sim_bytes = sim_bytes - evicted_size
+            sim_global = sim_global - evicted_size
+            sim_i = sim_i + 1
+        }
+        if sim_count + c.inflight.len() >= max_msgs
+            || sim_bytes + c.inflight_bytes + size > max_bytes
+            || sim_global + size > h.cfg.global_outbox_max_bytes {
+            d.dropped = d.dropped + 1
+            h.dropped_total = h.dropped_total + 1
+            return
+        }
         // Evict from the head until the new envelope fits. (Skipped
         // entirely when the inflight window alone fills the caps:
         // evicting queued envelopes could never make room then.)
         loop {
             if c.outbox.len() + c.inflight.len() < max_msgs
                 && c.outbox_bytes + c.inflight_bytes + size
-                    <= max_bytes {
+                    <= max_bytes
+                && h.queued_bytes_total + size
+                    <= h.cfg.global_outbox_max_bytes {
                 break
             }
             if c.outbox.is_empty() { break }
@@ -3405,7 +3605,9 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
             h.dropped_total = h.dropped_total + 1
         }
         if c.outbox.len() + c.inflight.len() < max_msgs
-            && c.outbox_bytes + c.inflight_bytes + size <= max_bytes {
+            && c.outbox_bytes + c.inflight_bytes + size <= max_bytes
+            && h.queued_bytes_total + size
+                <= h.cfg.global_outbox_max_bytes {
             c.outbox.push(e.clone())
             c.outbox_bytes = c.outbox_bytes + size
             h.queued_bytes_total = h.queued_bytes_total + size

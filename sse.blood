@@ -454,3 +454,190 @@ pub fn sse_last_event_id_bounded(headers: str, max_issued_id: u64) -> Result<u64
     }
     .Ok(n)
 }
+
+// ---------- request head validation (Host/Origin parity with WS) ----------
+
+// A validated SSE request head. `origin` is "" only for a
+// non-browser client when no Origin allowlist is configured;
+// `last_event_id` is the parsed resume cursor (0 when absent).
+pub struct SseRequest {
+    pub path: str
+    pub host: str
+    pub origin: str
+    pub last_event_id: u64
+}
+
+// Validate an SSE client's request head (request line plus headers)
+// before authenticating/streaming — the same fail-closed shape as
+// ws_check_upgrade_request, which sse_response_headers alone could
+// not give: it only ever saw an Origin string the caller extracted,
+// so a spoofed/rebound Host, a duplicate Cookie/Authorization (two
+// parsers disagreeing on whose credential it is), a duplicate
+// Last-Event-ID, an obs-folded header, trailing data after the head,
+// or an ambiguous request path could all reach the stream handler
+// unchecked. An Upgrade header is refused outright: this endpoint
+// is not a WebSocket, and upgrade confusion between the two
+// transports on one route is exactly how auth checks get skipped.
+//
+// Origin policy matches the handshake: a non-empty allowlist
+// requires an exact Origin match; an empty allowlist refuses any
+// Origin. Host must be present and syntactically valid, and
+// allowlisted when allowed_hosts is non-empty (empty accepts any
+// valid Host — prefer the strict variant under more than one name).
+// The returned last_event_id is canonical-parsed here; still bound
+// it against hub.last_envelope_id() (sse_last_event_id_bounded
+// semantics) before trusting it as a resume/ack cursor.
+pub fn sse_check_request_head(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<SseRequest, str> {
+    sse_check_request_impl(headers, allowed_origins, allowed_hosts, false)
+}
+
+// Fail-closed variant: an empty allowed_hosts is refused outright
+// instead of accepting any Host (DNS-rebinding / virtual-host
+// confusion), mirroring ws_check_upgrade_request_strict.
+pub fn sse_check_request_head_strict(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<SseRequest, str> {
+    sse_check_request_impl(headers, allowed_origins, allowed_hosts, true)
+}
+
+fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, require_host_allowlist: bool) -> Result<SseRequest, str> {
+    if require_host_allowlist && allowed_hosts.is_empty() {
+        return .Err("no host allowlist configured")
+    }
+    for allowed in allowed_origins {
+        if !ws_valid_origin(allowed) {
+            return .Err("invalid allowed origin: ${allowed}")
+        }
+    }
+    for allowed in allowed_hosts {
+        if !ws_valid_host(allowed) {
+            return .Err("invalid allowed host: ${allowed}")
+        }
+    }
+    if headers.len() > WS_MAX_HEAD_BYTES {
+        return .Err("request head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= headers.len() { break }
+        let b = headers.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return .Err("control character in request head")
+        }
+        i = i + 1
+    }
+    let lines = headers.lines()
+    if lines.is_empty() { return .Err("empty request") }
+    let request = lines[0].split(" ")
+    if request.len() != 3 || request[0] != "GET" {
+        return .Err("sse request must be a GET")
+    }
+    if !request[1].starts_with("/")
+        || request[1].starts_with("//")
+        || request[1].contains("\\")
+        || request[1].contains("#") {
+        return .Err("invalid request path")
+    }
+    if request[2] != "HTTP/1.1" {
+        return .Err("sse request requires HTTP/1.1")
+    }
+    let path = request[1].clone()
+    let seen = Vec.new<str>()
+    let host = ""
+    let origin = ""
+    let has_origin = false
+    let cursor = ""
+    let has_cursor = false
+    let count: u64 = 0
+    let ended = false
+    let li: u64 = 1
+    loop {
+        if li >= lines.len() { break }
+        let line = lines[li]
+        li = li + 1
+        if line.is_empty() {
+            ended = true
+            continue
+        }
+        if ended {
+            return .Err("trailing data after request head")
+        }
+        count = count + 1
+        if count > WS_MAX_HEADERS {
+            return .Err("too many request headers")
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            return .Err("folded request header")
+        }
+        let colon = rt_find_byte(line, 58)
+        if colon <= 0 { return .Err("malformed request header") }
+        let name = std.text.ascii_lower_str(line[0..colon.to_u64()].clone())
+        if !ws_valid_token(name) {
+            return .Err("malformed request header name")
+        }
+        let value = line[colon.to_u64() + 1..line.len()].trim()
+        if name == "upgrade" {
+            return .Err("upgrade header on sse request")
+        }
+        let critical = name == "host" || name == "origin"
+            || name == "cookie" || name == "authorization"
+            || name == "last-event-id"
+        if critical {
+            if rt_contains_str(seen, name) {
+                return .Err("duplicate request header: ${name}")
+            }
+            seen.push(name.clone())
+        }
+        if name == "host" { host = value.clone() }
+        else if name == "origin" { origin = value.clone(); has_origin = true }
+        else if name == "last-event-id" {
+            cursor = value.clone()
+            has_cursor = true
+        }
+    }
+    if host.is_empty() { return .Err("missing Host header") }
+    if !ws_valid_host(host) { return .Err("invalid Host header") }
+    if !ws_host_allowed(host, allowed_hosts) {
+        return .Err("Host not allowed: ${host}")
+    }
+    if has_origin {
+        if !ws_valid_origin(origin) {
+            return .Err("invalid Origin header")
+        }
+        if allowed_origins.is_empty() {
+            return .Err("Origin present but no origin allowlist configured")
+        }
+        if !ws_origin_allowed(origin, allowed_origins) {
+            return .Err("Origin not allowed: ${origin}")
+        }
+    } else if !allowed_origins.is_empty() {
+        return .Err("missing Origin header")
+    }
+    // Canonical decimal cursor, same rules as sse_last_event_id:
+    // no leading zeros, no sign/whitespace inside, u64-bounded.
+    let last_event_id: u64 = 0
+    if has_cursor {
+        if cursor.is_empty() || cursor.len() > 20
+            || (cursor.len() > 1 && cursor.starts_with("0")) {
+            return .Err("invalid Last-Event-ID header")
+        }
+        let j: u64 = 0
+        loop {
+            if j >= cursor.len() { break }
+            let b = cursor.byte(j)
+            if b < 48 || b > 57 {
+                return .Err("invalid Last-Event-ID header")
+            }
+            let digit = (b - 48).to_u64()
+            if last_event_id > (18446744073709551615 - digit) / 10 {
+                return .Err("Last-Event-ID out of range")
+            }
+            last_event_id = last_event_id * 10 + digit
+            j = j + 1
+        }
+    }
+    .Ok(SseRequest {
+        path: path,
+        host: host,
+        origin: origin,
+        last_event_id: last_event_id,
+    })
+}

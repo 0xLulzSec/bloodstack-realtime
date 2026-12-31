@@ -571,3 +571,128 @@ test "security ws duplicate cookie and ambiguous path refused" {
     let head2 = "GET /\\admin HTTP/1.1\r\nHost: app.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://app.example.com\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"
     assert ws_check_upgrade_request(head2, ["https://app.example.com"], []) is .Err(_)
 }
+
+test "security ws strict host allowlist fail closed" {
+    let head = w_head("Origin: https://app.example.com\r\n")
+    // Legacy entry point: empty allowlist accepts any valid Host.
+    assert ws_check_upgrade_request(
+        head, ["https://app.example.com"], [],
+    ) is .Ok(_)
+    // Strict entry point: empty allowlist is refused outright.
+    assert ws_check_upgrade_request_strict(
+        head, ["https://app.example.com"], [],
+    ) is .Err(_)
+    assert ws_check_upgrade_request_strict(
+        head, ["https://app.example.com"], ["example.com"],
+    ) is .Ok(_)
+    assert ws_check_upgrade_request_strict(
+        head, ["https://app.example.com"], ["other.example.com"],
+    ) is .Err(_)
+}
+
+test "security ws fragmentation control flood and caps clamped" {
+    // Interleaved ping flood inside one fragmented message.
+    let r = WsReassembler.new(0)
+    let start = WsFrame {
+        fin: false, opcode: WS_OP_BINARY, masked: false, payload: [1],
+    }
+    assert r.push_at(start, 100) is .Ok(_)
+    let ping = WsFrame {
+        fin: true, opcode: WS_OP_PING, masked: false, payload: [1],
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        assert r.push_at(ping, 100) is .Ok(_)
+        i = i + 1
+    }
+    assert r.push_at(ping, 100) is .Err(_)
+    assert r.is_poisoned()
+    // Default fragment deadline (30 s) enforced via push_at.
+    let r2 = WsReassembler.new(0)
+    assert r2.push_at(start, 100) is .Ok(_)
+    let last = WsFrame {
+        fin: true, opcode: WS_OP_CONTINUATION, masked: false,
+        payload: [2],
+    }
+    assert r2.push_at(last, 30101) is .Err(_)
+    let r3 = WsReassembler.new(0)
+    assert r3.push_at(start, 100) is .Ok(_)
+    assert r3.push_at(last, 30100) is .Ok(_)
+    // Caller caps above the ceiling are clamped: a declared payload
+    // of 16 MiB + 1 errors from the header even with a huge cap.
+    assert ws_max_frame_bytes(999999999) == 16777216 + 14
+    assert ws_decode_server_frame(
+        [130, 127, 0, 0, 0, 0, 1, 0, 0, 1], 999999999,
+    ).status == "error"
+}
+
+test "security ws compression offer not negotiated rsv refused" {
+    // Browsers offer permessage-deflate by default: the handshake
+    // succeeds, but no extension is negotiated in the 101, and a
+    // compressed (RSV1) frame is then a protocol error — the
+    // decompression-bomb surface stays closed.
+    let head = w_head(
+        "Origin: https://app.example.com\r\nSec-WebSocket-Extensions: permessage-deflate; client_max_window_bits\r\n",
+    )
+    let up = ws_check_upgrade_request(
+        head, ["https://app.example.com"], ["example.com"],
+    )
+    assert up is .Ok(_)
+    if up is .Ok(v) {
+        let resp = ws_handshake_response_selected(v, "")
+        assert resp is .Ok(_)
+        if resp is .Ok(text) {
+            assert !text.contains("Sec-WebSocket-Extensions")
+            assert !text.contains("permessage-deflate")
+        }
+    }
+    assert ws_decode_server_frame([193, 0], 0).status == "error"
+    assert ws_decode_client_frame([193, 128, 0, 0, 0, 0], 0).status
+        == "error"
+}
+
+test "security ping flood outside fragment capped" {
+    let r = WsReassembler.new(0)
+    let ping = WsFrame { fin: true, opcode: WS_OP_PING, masked: false, payload: Vec.new<u8>() }
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        let res = r.push(ping)
+        if i >= 128 { assert res is .Err(_); break }
+        assert res is .Ok(_)
+        i = i + 1
+    }
+}
+
+test "security data frame resets consecutive ping count" {
+    let r = WsReassembler.new(0)
+    let ping = WsFrame {
+        fin: true, opcode: WS_OP_PING, masked: false,
+        payload: Vec.new<u8>(),
+    }
+    let i: u64 = 0
+    loop {
+        if i >= 128 { break }
+        assert r.push(ping) is .Ok(_)
+        i = i + 1
+    }
+    // A data frame resets the count; another 128 pings pass, and a
+    // close is accepted even at the cap.
+    let text = WsFrame {
+        fin: true, opcode: WS_OP_TEXT, masked: false,
+        payload: std.bytes.of_str("hi"),
+    }
+    assert r.push(text) is .Ok(_)
+    let j: u64 = 0
+    loop {
+        if j >= 128 { break }
+        assert r.push(ping) is .Ok(_)
+        j = j + 1
+    }
+    let close = WsFrame {
+        fin: true, opcode: WS_OP_CLOSE, masked: false,
+        payload: Vec.new<u8>(),
+    }
+    assert r.push(close) is .Ok(_)
+}

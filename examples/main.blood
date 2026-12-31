@@ -244,6 +244,19 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sy
         std.sys.Stdio.write_out("sse bytes=${sse.len()}\n")?
     }
 
+    // SSE request head validated at WS-handshake parity (strict
+    // Host allowlist) before any streaming would start.
+    let sse_head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nLast-Event-ID: 1\r\n\r\n"
+    let sse_req = match sse_check_request_head_strict(
+        sse_head, ["https://app.example.com"], ["api.example.com"],
+    ) {
+        .Ok(v) => v,
+        .Err(_) => SseRequest {
+            path: "", host: "", origin: "", last_event_id: 0,
+        },
+    }
+    std.sys.Stdio.write_out("sse head path=${sse_req.path} host=${sse_req.host} cursor=${sse_req.last_event_id}\n")?
+
     // Handshake accept key for the RFC 6455 example client key.
     let accept = match ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") {
         .Ok(v) => v,

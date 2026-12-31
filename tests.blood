@@ -358,7 +358,11 @@ test "backpressure coalesce latest replaces same stream" {
     assert d.coalesced == 1 && d.queued == 0 && d.dropped == 0
     let got = hub.peek(a, 0)
     assert got.len() == 2
-    assert got[0].payload == "ana still typing"
+    // Coalesced envelope moves to the tail: outbox id order is
+    // preserved, so ack/resume cursors cannot skip intermediates.
+    assert got[0].payload == "hello"
+    assert got[1].payload == "ana still typing"
+    assert got[0].id < got[1].id
     // No queued envelope for a different stream: dropped.
     let d2 = t_delivery(hub.send_to(a, envelope("presence", "away"), 2))
     assert d2.dropped == 1 && d2.coalesced == 0
@@ -902,9 +906,16 @@ test "global outbox budget bounds total queued bytes" {
     let b = t_id(hub.connect(t_principal("budi"), 0))
     assert t_delivery(hub.send_to(a, probe, 0)).queued == 1
     assert t_delivery(hub.send_to(b, probe, 0)).queued == 1
-    // Per-connection caps have room, the global budget does not.
-    let d = t_delivery(hub.send_to(a, probe, 0))
+    // Per-connection caps have room, the global budget does not: a
+    // connection with an empty queue cannot queue past it.
+    let c = t_id(hub.connect(t_principal("citra"), 0))
+    let d = t_delivery(hub.send_to(c, probe, 0))
     assert d.queued == 0 && d.dropped == 1
+    assert hub.stats().queued_bytes == size * 2
+    // But DropOldest replacement of a connection's own queued bytes
+    // is net-zero against the budget and still goes through.
+    let d2 = t_delivery(hub.send_to(a, probe, 0))
+    assert d2.queued == 1 && d2.dropped == 1
     assert hub.stats().queued_bytes == size * 2
     // Draining frees budget.
     let _ = hub.drain(a, 0, 0)
@@ -1560,4 +1571,356 @@ test "security broadcast fanout costs more than one token" {
     assert hub.broadcast_except(sender, envelope("m", "x"), 0) is .Ok(_)
     // 200 targets must cost >1 token: second immediate broadcast refused.
     assert hub.broadcast_except(sender, envelope("m", "y"), 0) is .Err(_)
+}
+
+// ---------- differential security review r3 ----------
+
+test "security resume wrong principal consumes token uniform error" {
+    let hub = Hub.new()
+    let ana = p_id(hub.connect(p_principal("ana", ["join:secret"]), 0))
+    let tok = p_token(mut hub, ana, 0)
+    assert hub.disconnect(ana, 10, "drop")
+    // Unknown token and wrong-principal token are indistinguishable.
+    let unknown = hub.resume(
+        p_principal("ana", []), "00000000000000000000000000000000",
+        0, "fedcba9876543210-entropy", 20,
+    )
+    let unknown_err = match unknown { .Ok(_) => "", .Err(m) => m }
+    let wrong = hub.resume(
+        p_principal("budi", []), tok, 0,
+        "fedcba9876543210-entropy", 20,
+    )
+    let wrong_err = match wrong { .Ok(_) => "", .Err(m) => m }
+    assert unknown_err == "invalid resume token"
+    assert wrong_err == unknown_err
+    // Presentation consumed it: the right principal cannot retry.
+    let retry = hub.resume(
+        p_principal("ana", ["join:secret"]), tok, 0,
+        "fedcba9876543210-entropy", 30,
+    )
+    let retry_err = match retry { .Ok(_) => "", .Err(m) => m }
+    assert retry_err == unknown_err
+    assert hub.resume_session_count() == 0
+    // An expired-principal presentation consumes too, same error.
+    let ana2 = p_id(hub.connect(p_principal("ana", []), 100))
+    let tok2 = p_token(mut hub, ana2, 100)
+    assert hub.disconnect(ana2, 110, "drop")
+    let expired = hub.resume(
+        principal_expiring(p_principal("ana", []), 150), tok2, 0,
+        "fedcba9876543210-entropy", 200,
+    )
+    let expired_err = match expired { .Ok(_) => "", .Err(m) => m }
+    assert expired_err == unknown_err
+    assert hub.resume(
+        p_principal("ana", []), tok2, 0,
+        "fedcba9876543210-entropy", 210,
+    ) is .Err(_)
+}
+
+test "security presence room hides connection ids" {
+    let hub = Hub.new()
+    let phone = p_id(hub.connect(p_principal("ana", ["join:public"]), 0))
+    let laptop = p_id(hub.connect(p_principal("ana", ["join:public"]), 0))
+    let budi = p_id(hub.connect(p_principal("budi", ["join:public"]), 0))
+    let _ = hub.join(phone, "public", 0)
+    let _ = hub.join(laptop, "public", 0)
+    let _ = hub.join(budi, "public", 0)
+    // Fan-out snapshot: no ids, no device count, for anyone.
+    for p in hub.presence("public") {
+        assert p.connections.is_empty()
+    }
+    // Trusted server view still has both devices.
+    let full = hub.presence_of("ana")
+    assert full is .Some(_)
+    if full is .Some(v) { assert v.connections.len() == 2 }
+    // Raw events carry ids for server routing; the client form zeroes.
+    let events = hub.drain_events(0)
+    assert events.len() > 0
+    let saw_id = false
+    for e in events {
+        if e.connection_id == phone { saw_id = true }
+        let client = presence_event_for_client(e)
+        assert client.connection_id == 0
+        assert client.kind == e.kind && client.seq == e.seq
+    }
+    assert saw_id
+}
+
+test "security nack requeue cannot exceed outbox caps" {
+    let probe = envelope("m", "one")
+    let size = envelope_size(probe)
+    let cfg = default_config()
+    cfg.policy = .DropNewest
+    cfg.outbox_max_messages = 2
+    cfg.outbox_max_bytes = size * 2
+    cfg.inflight_max_messages = 10
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let _ = hub.send_to(a, envelope("m", "two"), 0)
+    let taken = hub.take_for_delivery(a, 0, 0)
+    assert taken.len() == 2
+    // Inflight still counts against the caps: no refill room.
+    let d = t_delivery(hub.send_to(a, envelope("m", "six"), 0))
+    assert d.queued == 0 && d.dropped == 1
+    assert hub.nack(a, taken[0].id, 0)
+    assert hub.outbox_len(a) == 1
+    let d2 = t_delivery(hub.send_to(a, envelope("m", "six"), 0))
+    assert d2.queued == 0 && d2.dropped == 1
+    assert hub.requeue_inflight(a, 0) == 1
+    assert hub.outbox_len(a) == 2
+    assert hub.outbox_bytes(a) <= size * 2
+    assert hub.inflight_len(a) == 0
+}
+
+test "security forged ack and empty drain are rate bounded" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 3
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let taken = hub.take_for_delivery(a, 0, 0)
+    assert taken.len() == 1
+    // Three forged acks drain the abuse bucket; even the legitimate
+    // ack is then refused unscanned until refill.
+    assert !hub.ack(a, 9999, 0)
+    assert !hub.ack(a, 9998, 0)
+    assert !hub.ack(a, 9997, 0)
+    assert !hub.ack(a, taken[0].id, 0)
+    assert hub.inflight_len(a) == 1
+    assert hub.stats().rate_limited_total >= 1
+    assert hub.ack(a, taken[0].id, 1000)
+    assert hub.inflight_len(a) == 0
+    // Empty-drain polling is charged the same way.
+    let hub2 = Hub.with_config(cfg)
+    let b = p_id(hub2.connect(p_principal("budi", []), 0))
+    assert hub2.drain(b, 0, 0).is_empty()
+    assert hub2.drain(b, 0, 0).is_empty()
+    assert hub2.drain(b, 0, 0).is_empty()
+    let _ = hub2.send_to(b, envelope("m", "hi"), 0)
+    assert hub2.drain(b, 0, 0).is_empty()
+    assert hub2.outbox_len(b) == 1
+    assert hub2.drain(b, 0, 1000).len() == 1
+    // Nack cycling on one envelope is bounded too.
+    let cfg3 = default_config()
+    cfg3.client_rate_burst = 2
+    cfg3.client_rate_per_sec = 1
+    let hub3 = Hub.with_config(cfg3)
+    let c = p_id(hub3.connect(p_principal("citra", []), 0))
+    let _ = hub3.send_to(c, envelope("m", "one"), 0)
+    let t1 = hub3.take_for_delivery(c, 0, 0)
+    assert hub3.nack(c, t1[0].id, 0)
+    let t2 = hub3.take_for_delivery(c, 0, 0)
+    assert hub3.nack(c, t2[0].id, 0)
+    // Bucket exhausted: the cycle stops (take itself is refused)
+    // until refill, with the envelope safe in the outbox.
+    let t3 = hub3.take_for_delivery(c, 0, 0)
+    assert t3.is_empty()
+    assert hub3.outbox_len(c) == 1
+    let t4 = hub3.take_for_delivery(c, 0, 1000)
+    assert t4.len() == 1
+    assert hub3.nack(c, t4[0].id, 1000)
+}
+
+test "security connect churn per user rate bounded" {
+    let cfg = default_config()
+    cfg.connect_rate_burst = 3
+    cfg.connect_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let i: u64 = 0
+    loop {
+        if i >= 3 { break }
+        let id = p_id(hub.connect(p_principal("ana", []), 0))
+        assert id > 0
+        assert hub.disconnect(id, 0, "churn")
+        i = i + 1
+    }
+    // Sequential churn never hit the concurrent cap, but the bucket
+    // retained across disconnect refuses the fourth fresh connect.
+    assert hub.connect(p_principal("ana", []), 0) is .Err(_)
+    // Another principal is unaffected; refill admits Ana again.
+    assert hub.connect(p_principal("budi", []), 0) is .Ok(_)
+    assert hub.connect(p_principal("ana", []), 1000) is .Ok(_)
+}
+
+test "security tenant connection cap fairness" {
+    let cfg = default_config()
+    cfg.max_connections_per_tenant = 2
+    let hub = Hub.with_config(cfg)
+    let a1 = p_id(hub.connect(
+        principal_in_tenant(p_principal("ana", []), "acme"), 0,
+    ))
+    let _a2 = p_id(hub.connect(
+        principal_in_tenant(p_principal("budi", []), "acme"), 0,
+    ))
+    assert hub.tenant_connection_count("acme") == 2
+    // Acme is full; Globex still connects.
+    assert hub.connect(
+        principal_in_tenant(p_principal("citra", []), "acme"), 0,
+    ) is .Err(_)
+    assert hub.connect(
+        principal_in_tenant(p_principal("citra", []), "globex"), 0,
+    ) is .Ok(_)
+    // A disconnect frees the tenant slot.
+    assert hub.disconnect(a1, 10, "bye")
+    assert hub.tenant_connection_count("acme") == 1
+    assert hub.connect(
+        principal_in_tenant(p_principal("dodi", []), "acme"), 10,
+    ) is .Ok(_)
+}
+
+test "security tenant scope helper and hub enforcement" {
+    let bound = principal_in_tenant(p_principal("ana", [
+        "join:acme:*", "subscribe:acme.#", "publish:acme.#",
+        "send:acme:budi",
+    ]), "acme")
+    assert principal_tenant_scopes_bound(bound)
+    assert principal_require_tenant_scopes(bound) is .Ok(_)
+    // Every unbound shape is refused, including prefix lookalikes.
+    let unbound: Vec<Vec<str>> = [
+        ["join:*"], ["join:globex:*"], ["join:acme2:*"],
+        ["subscribe:#"], ["subscribe:globex.#"],
+        ["publish:#"], ["publish:globex.#"],
+        ["send:*"], ["send:budi"], ["broadcast:*"],
+    ]
+    for scopes in unbound {
+        let p = principal_in_tenant(p_principal("ana", scopes), "acme")
+        assert !principal_tenant_scopes_bound(p)
+        assert principal_require_tenant_scopes(p) is .Err(_)
+    }
+    assert !principal_tenant_scopes_bound(p_principal("ana", []))
+    let sep_tenant = principal_in_tenant(
+        p_principal("ana", ["join:acme:evil:*"]), "acme:evil",
+    )
+    assert !principal_tenant_scopes_bound(sep_tenant)
+    // Hub enforcement fails closed at connect when configured.
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let id = p_id(hub.connect(bound, 0))
+    assert id > 0
+    assert t_bool(hub.join(id, "acme:chat", 0))
+    assert hub.join(id, "globex:chat", 0) is .Err(_)
+    assert hub.connect(
+        principal_in_tenant(p_principal("eve", ["join:*"]), "acme"), 0,
+    ) is .Err(_)
+    assert hub.connect(p_principal("mallory", []), 0) is .Err(_)
+}
+
+test "security resume future cursor resyncs instead of skipping" {
+    let hub = Hub.new()
+    let ana = p_id(hub.connect(p_principal("ana", []), 0))
+    let tok = p_token(mut hub, ana, 0)
+    assert hub.disconnect(ana, 10, "drop")
+    let _ = hub.send_to_user("ana", envelope("dm", "missed"), 20)
+    assert hub.last_envelope_id() == 1
+    // Spoofed / previous-incarnation cursor past every issued id:
+    // replay is not silently skipped; resync is flagged.
+    let r = hub.resume(
+        p_principal("ana", []), tok, 999999,
+        "fedcba9876543210-entropy", 30,
+    )
+    assert r is .Ok(_)
+    if r is .Ok(v) {
+        assert v.resync_required
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "missed"
+    }
+}
+
+test "security session id bound to one principal" {
+    let hub = Hub.new()
+    let a = principal_with_scopes(principal("ana", "shared-sess"), ["join:*"])
+    let b = principal_with_scopes(principal("budi", "shared-sess"), ["join:*"])
+    assert hub.connect(a, 0) is .Ok(_)
+    assert hub.connect(b, 0) is .Err(_)
+}
+test "security unicode spoof user and session refused" {
+    let hub = Hub.new()
+    assert hub.connect(principal("admin\u{200b}", "s1"), 0) is .Err(_)
+    assert hub.connect(principal("ana\u{202e}nimda", "s2"), 0) is .Err(_)
+    assert hub.connect(principal("\u{a0}ana", "s3"), 0) is .Err(_)
+    assert hub.connect(principal("ana", "sess\u{200b}x"), 0) is .Err(_)
+    // Legitimate non-ASCII names still connect.
+    assert hub.connect(principal("jos\u{e9}", "s4"), 0) is .Ok(_)
+}
+test "security low diversity or oversize resume entropy refused" {
+    let hub = Hub.new()
+    let id = t_id(hub.connect(t_principal("ana"), 0))
+    assert hub.issue_resume_token(id, "aaaaaaaaaaaaaaaaaaaa", 0) is .Err(_)
+    assert hub.issue_resume_token(id, t_repeat("0123456789abcdef", 100), 0) is .Err(_)
+    assert hub.issue_resume_token(id, "0123456789abcdef-entropy", 0) is .Ok(_)
+}
+
+test "security session squat cannot evict resume snapshot" {
+    let hub = Hub.new()
+    let ana = principal_with_scopes(principal("ana", "shared-sess"), ["join:*"])
+    let a = t_id(hub.connect(ana, 0))
+    let tok_r = hub.issue_resume_token(a, "0123456789abcdef-entropy", 0)
+    let tok = match tok_r { .Ok(v) => v.clone(), .Err(_) => "" }
+    assert hub.disconnect(a, 10, "drop")
+    // Another principal presenting the same session id while ana's
+    // snapshot is pending is refused, and ana can still resume.
+    let budi = principal_with_scopes(principal("budi", "shared-sess"), ["join:*"])
+    assert hub.connect(budi, 20) is .Err(_)
+    // Low-diversity resume entropy is a caller bug: refused before
+    // the token is consumed, so the real resume still works.
+    assert hub.resume(ana, tok, 0, "aaaaaaaaaaaaaaaaaaaa", 25) is .Err(_)
+    assert hub.resume(ana, tok, 0, "fedcba9876543210-entropy", 30) is .Ok(_)
+}
+
+test "security drop oldest keeps queue when global budget still full" {
+    let cfg = t_small_config(.DropOldest, 100, 100000)
+    let small = envelope("m", "1")
+    cfg.global_outbox_max_bytes = envelope_size(small) * 2
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.send_to(a, small, 0)
+    let _ = hub.send_to(b, small, 0)
+    // Evicting ana's whole queue still cannot fit this under the
+    // global budget (budi holds the rest): drop the new envelope,
+    // keep ana's queued one.
+    let big = envelope("m", t_repeat("x", 200))
+    let d = t_delivery(hub.send_to(a, big, 0))
+    assert d.queued == 0 && d.dropped == 1
+    let out = hub.drain(a, 0, 0)
+    assert out.len() == 1 && out[0].payload == "1"
+}
+test "security coalesce keeps outbox id order" {
+    let cfg = t_small_config(.CoalesceLatest, 2, 100000)
+    let hub = Hub.with_config(cfg)
+    let id = t_id(hub.connect(t_principal("ana"), 0))
+    let e1 = envelope_with_stream(envelope("typing", "v1"), "s")
+    let _ = hub.send_to(id, e1, 0)
+    let _ = hub.send_to(id, envelope("chat", "mid"), 0)
+    let d = t_delivery(hub.send_to(id, envelope_with_stream(envelope("typing", "v2"), "s"), 0))
+    assert d.coalesced == 1
+    let out = hub.drain(id, 0, 0)
+    assert out.len() == 2 && out[0].payload == "mid" && out[1].payload == "v2"
+    assert out[0].id < out[1].id
+}
+test "security coalesce net-zero under full global budget" {
+    let cfg = t_small_config(.CoalesceLatest, 2, 100000)
+    let probe = envelope_with_stream(envelope("typing", "v1"), "s")
+    cfg.global_outbox_max_bytes = envelope_size(probe) * 2
+    let hub = Hub.with_config(cfg)
+    let id = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.send_to(id, probe, 0)
+    let _ = hub.send_to(id, envelope_with_stream(envelope("typing", "xx"), "t"), 0)
+    // Global budget full, but replacing v1 with same-size v2 is net-zero.
+    let d = t_delivery(hub.send_to(id, envelope_with_stream(envelope("typing", "v2"), "s"), 0))
+    assert d.coalesced == 1
+}
+test "security drop oldest net-zero under full global budget" {
+    let cfg = t_small_config(.DropOldest, 1, 100000)
+    cfg.global_outbox_max_bytes = envelope_size(envelope("m", "1"))
+    let hub = Hub.with_config(cfg)
+    let id = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.send_to(id, envelope("m", "1"), 0)
+    let d = t_delivery(hub.send_to(id, envelope("m", "2"), 0))
+    assert d.queued == 1
+    let out = hub.drain(id, 0, 0)
+    assert out.len() == 1 && out[0].payload == "2"
 }

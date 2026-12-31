@@ -7,6 +7,49 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Differential review r4: SSE gains request-head validation at
+  WebSocket-handshake parity (`sse_check_request_head` /
+  `sse_check_request_head_strict` — required valid/allowlisted
+  `Host`, Origin policy, duplicate `Cookie`/`Authorization`/
+  `Last-Event-ID` refusal, `Upgrade` confusion refused, canonical
+  cursor parsed), a session id is bound to one (user, tenant) across
+  live connections and pending resume snapshots (a squatter can no
+  longer evict another principal's snapshot or share its revocation),
+  user/session ids refuse invisible/bidi Unicode spoofing codepoints
+  and Unicode-space edges, resume entropy is capped at 1024 bytes
+  with a distinct-byte diversity floor, the WS reassembler caps
+  consecutive ping/pong frames outside a fragment at 128 (data frame
+  resets, close always accepted), `CoalesceLatest` moves the
+  replacement to the outbox tail so envelope id order (and ack/resume
+  cursors) cannot skip intermediates, and coalesce/drop-oldest
+  replacements that free the connection's own queued bytes go through
+  under a full hub-wide byte budget (drop-oldest never evicts when the
+  replacement still cannot fit globally). 12 negative tests
+  (118 total).
+
+- Differential review r3: resume tokens are oracle-resistant (one
+  uniform `invalid resume token` error for missing/unknown/expired/
+  wrong-principal/revoked presentations, and a matched token is
+  consumed on first presentation whatever the outcome), room
+  `presence()` no longer leaks connection ids or device counts
+  (`presence_event_for_client` zeroes event ids for fan-out),
+  queued+inflight together count against outbox caps so
+  nack/requeue cannot exceed them, forged acks / empty drain-take
+  polls / nack-requeue cycles are rate-bounded (successful
+  ack/drain work is never charged), fresh connects are bounded by a
+  per-(tenant,user) churn bucket retained across disconnect with an
+  optional per-tenant concurrent cap, tenant-scope enforcement
+  helpers (`principal_tenant_scopes_bound`,
+  `principal_require_tenant_scopes`, opt-in
+  `require_tenant_scoped_principals`) fail closed on unbound scopes,
+  `ws_check_upgrade_request_strict` refuses an empty Host allowlist,
+  WS fragmentation gains a default 30 s deadline, an interleaved
+  control-frame cap and hard cap ceilings (compression extensions
+  remain unnegotiated, RSV frames refused), and SSE
+  `Last-Event-ID` parsing refuses body/folded/whitespace/leading-zero
+  spoof shapes with a bounded variant against
+  `hub.last_envelope_id()` (future resume cursors resync instead of
+  silently skipping replay). 12 negative tests (106 total).
 - Differential review: client send paths clear unauthorized
   room/topic envelope fields (DM/broadcast room+topic spoofing into
   resume replay), resume binds the snapshot tenant and re-authorizes
@@ -103,6 +146,22 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Changed
 
+- Breaking (r3): `hub.drain` / `take_for_delivery` / `ack` /
+  `ack_through` / `nack` / `requeue_inflight` take `now_ms`;
+  `Config` gains `connect_rate_per_sec`, `connect_rate_burst`,
+  `max_connections_per_tenant` and
+  `require_tenant_scoped_principals` (construct via
+  `default_config()` and mutate; a literal `Config { .. }` must add
+  the fields); room `presence()` returns empty `connections`
+  (ids remain on the trusted `presence_of` view); inflight counts
+  against outbox caps, so a full inflight window blocks new queueing
+  until ack/drain; resume failures share one error string and a
+  wrong-principal presentation burns the token; fresh connects are
+  churn-rate-limited per (tenant,user) by default (10/s, burst 20);
+  `WsReassembler.new` defaults to a 30 s fragment deadline and WS
+  caps clamp to 16 MiB / 65,536 fragments; non-canonical
+  `Last-Event-ID` shapes that were previously ignored or accepted
+  are now errors.
 - Breaking: `Config` gains the limit fields above (construct via
   `default_config()` and mutate), `Presence`/`PresenceEvent` gain
   `seq`, `Envelope` gains `stream_id` (wire form unchanged unless

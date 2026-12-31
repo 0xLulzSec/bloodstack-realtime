@@ -41,6 +41,13 @@ pub const WS_DEFAULT_MAX_PAYLOAD: u64 = 1048576
 pub const WS_MAX_PAYLOAD_CEILING: u64 = 16777216
 pub const WS_MAX_FRAGMENTS_CEILING: u64 = 65536
 pub const WS_MAX_CONTROL_FRAMES_PER_FRAGMENT: u64 = 128
+// Consecutive ping/pong frames with no data frame between them.
+// Outside a fragmented message each ping obliges the caller to send
+// a pong, so an unbounded ping stream is a CPU/bandwidth
+// amplification flood that never touches the hub rate bucket (the
+// transport answers before any client operation). Any data frame
+// resets the count; close is always accepted.
+pub const WS_MAX_CONSECUTIVE_CONTROL_FRAMES: u64 = 128
 // Default deadline for completing a fragmented message when the
 // caller feeds push_at a clock (WsReassembler.new).
 pub const WS_DEFAULT_FRAGMENT_TIMEOUT_MS: u64 = 30000
@@ -423,6 +430,7 @@ pub struct WsReassembler {
     payload: Vec<u8>
     fragments: u64
     control_frames: u64
+    consecutive_control: u64
     started_at_ms: u64
     started: bool
     poisoned: bool
@@ -461,6 +469,7 @@ pub fn WsReassembler.new_limited(max_message_bytes: u64, max_fragments: u64, fra
         payload: Vec.new<u8>(),
         fragments: 0,
         control_frames: 0,
+        consecutive_control: 0,
         started_at_ms: 0,
         started: false,
         poisoned: false,
@@ -488,6 +497,7 @@ pub fn WsReassembler.reset(mut r: WsReassembler) {
     r.payload = Vec.new<u8>()
     r.fragments = 0
     r.control_frames = 0
+    r.consecutive_control = 0
     r.started_at_ms = 0
     r.started = false
     r.poisoned = false
@@ -499,6 +509,7 @@ priv fn WsReassembler.fail(mut r: WsReassembler, message: str) -> Result<Option<
     r.payload = Vec.new<u8>()
     r.fragments = 0
     r.control_frames = 0
+    r.consecutive_control = 0
     r.started_at_ms = 0
     r.started = false
     r.poisoned = true
@@ -549,6 +560,15 @@ pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) 
         return r.fail("fragmented message exceeded its deadline")
     }
     if ws_is_control(frame.opcode) {
+        if frame.opcode == WS_OP_PING || frame.opcode == WS_OP_PONG {
+            r.consecutive_control = r.consecutive_control + 1
+            if r.consecutive_control
+                > WS_MAX_CONSECUTIVE_CONTROL_FRAMES {
+                return r.fail(
+                    "too many consecutive control frames",
+                )
+            }
+        }
         if r.active {
             // Interleaved control frames are legal but unbounded
             // ping/pong interleave inside one fragmented message is
@@ -581,6 +601,9 @@ pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) 
             .Err(m) => return r.fail(m),
         }
     }
+    // Any data frame proves the peer is doing more than flooding
+    // pings: reset the consecutive-control count.
+    r.consecutive_control = 0
     if frame.opcode == WS_OP_CONTINUATION {
         if !r.active {
             return r.fail("continuation frame without a fragmented message")
@@ -601,6 +624,7 @@ pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) 
         r.payload = Vec.new<u8>()
         r.fragments = 0
         r.control_frames = 0
+    r.consecutive_control = 0
         r.started_at_ms = 0
         r.started = false
         let msg_r = ws_finish_message(opcode, payload)
@@ -630,6 +654,7 @@ pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) 
             r.payload = frame.payload.clone()
             r.fragments = 1
             r.control_frames = 0
+    r.consecutive_control = 0
             r.started_at_ms = now_ms
             r.started = now_ms > 0
             .Ok(.None)

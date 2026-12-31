@@ -158,3 +158,103 @@ test "security sse origin echoed normalized" {
         assert v.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
     }
 }
+
+test "security sse last event id spoof shapes refused" {
+    // A cursor after the blank line is body, not a header.
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nLast-Event-ID: 5\r\n\r\nLast-Event-ID: 999\r\n"
+    let id_r = sse_last_event_id(head)
+    assert id_r is .Ok(_)
+    if id_r is .Ok(v) { assert v == 5 }
+    let body_only = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n\r\nLast-Event-ID: 999\r\n"
+    let absent_r = sse_last_event_id(body_only)
+    if absent_r is .Ok(v) { assert v == 0 }
+    // Obs-fold, whitespace-before-colon, leading zeros, controls:
+    // parser-differential shapes are errors, never silently ignored.
+    assert sse_last_event_id(" Last-Event-ID: 5\r\n") is .Err(_)
+    assert sse_last_event_id("Last-Event-ID : 5\r\n") is .Err(_)
+    assert sse_last_event_id("Last-Event-ID: 007\r\n") is .Err(_)
+    assert sse_last_event_id("Last-Event-ID: 5\u{1}\r\n") is .Err(_)
+    // Bounded variant: a future cursor is refused, an issued one ok.
+    assert sse_last_event_id_bounded(
+        "Last-Event-ID: 999\r\n", 10,
+    ) is .Err(_)
+    let ok_r = sse_last_event_id_bounded("Last-Event-ID: 10\r\n", 10)
+    assert ok_r is .Ok(_)
+    if ok_r is .Ok(v) { assert v == 10 }
+    let none_r = sse_last_event_id_bounded("Host: x\r\n\r\n", 10)
+    if none_r is .Ok(v) { assert v == 0 }
+}
+
+test "security sse request head host and origin parity" {
+    let origins: Vec<str> = ["https://app.example.com"]
+    let hosts: Vec<str> = ["api.example.com"]
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nLast-Event-ID: 42\r\n\r\n"
+    let ok_r = sse_check_request_head_strict(head, origins, hosts)
+    assert ok_r is .Ok(_)
+    if ok_r is .Ok(v) {
+        assert v.path == "/events" && v.host == "api.example.com"
+        assert v.origin == "https://app.example.com"
+        assert v.last_event_id == 42
+    }
+    // Strict refuses an empty host allowlist; legacy accepts any
+    // syntactically valid Host but still requires one.
+    assert sse_check_request_head_strict(head, origins, Vec.new<str>()) is .Err(_)
+    assert sse_check_request_head(
+        "GET /events HTTP/1.1\r\nHost: anything.example\r\n\r\n",
+        Vec.new<str>(), Vec.new<str>(),
+    ) is .Ok(_)
+    assert sse_check_request_head(
+        "GET /events HTTP/1.1\r\n\r\n", Vec.new<str>(), Vec.new<str>(),
+    ) is .Err(_)
+    // Rebound/spoofed Host and unlisted/missing Origin are refused.
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: evil.example.com\r\nOrigin: https://app.example.com\r\n\r\n",
+        origins, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://evil.example.com\r\n\r\n",
+        origins, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        origins, hosts,
+    ) is .Err(_)
+}
+
+test "security sse request head parser differentials refused" {
+    let none = Vec.new<str>()
+    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
+    // Duplicate credential / cursor headers: two parsers must never
+    // disagree on whose stream or which cursor this is.
+    assert sse_check_request_head(
+        "${base}Cookie: a=1\r\nCookie: a=2\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Authorization: Bearer x\r\nAuthorization: Bearer y\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Last-Event-ID: 1\r\nLast-Event-ID: 2\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Last-Event-ID: 007\r\n\r\n", none, none,
+    ) is .Err(_)
+    // Upgrade confusion, obs-fold, trailing data, ambiguous path.
+    assert sse_check_request_head(
+        "${base}Upgrade: websocket\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base} folded\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}\r\nGET /admin HTTP/1.1\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "GET //evil.example/events HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "POST /events HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+}
