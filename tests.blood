@@ -1682,15 +1682,13 @@ test "security forged ack and empty drain are rate bounded" {
     let _ = hub.send_to(a, envelope("m", "one"), 0)
     let taken = hub.take_for_delivery(a, 0, 0)
     assert taken.len() == 1
-    // Three forged acks drain the abuse bucket; even the legitimate
-    // ack is then refused unscanned until refill.
+    // Three forged acks drain the abuse bucket, but the legitimate
+    // ack still retires the inflight envelope (r5: an empty bucket
+    // must not block successful ack work until refill).
     assert !hub.ack(a, 9999, 0)
     assert !hub.ack(a, 9998, 0)
     assert !hub.ack(a, 9997, 0)
-    assert !hub.ack(a, taken[0].id, 0)
-    assert hub.inflight_len(a) == 1
-    assert hub.stats().rate_limited_total >= 1
-    assert hub.ack(a, taken[0].id, 1000)
+    assert hub.ack(a, taken[0].id, 0)
     assert hub.inflight_len(a) == 0
     // Empty-drain polling is charged the same way.
     let hub2 = Hub.with_config(cfg)
@@ -1699,9 +1697,9 @@ test "security forged ack and empty drain are rate bounded" {
     assert hub2.drain(b, 0, 0).is_empty()
     assert hub2.drain(b, 0, 0).is_empty()
     let _ = hub2.send_to(b, envelope("m", "hi"), 0)
-    assert hub2.drain(b, 0, 0).is_empty()
-    assert hub2.outbox_len(b) == 1
-    assert hub2.drain(b, 0, 1000).len() == 1
+    // A drain that retires envelopes is not gated on the bucket.
+    assert hub2.drain(b, 0, 0).len() == 1
+    assert hub2.outbox_len(b) == 0
     // Nack cycling on one envelope is bounded too.
     let cfg3 = default_config()
     cfg3.client_rate_burst = 2
@@ -1713,14 +1711,15 @@ test "security forged ack and empty drain are rate bounded" {
     assert hub3.nack(c, t1[0].id, 0)
     let t2 = hub3.take_for_delivery(c, 0, 0)
     assert hub3.nack(c, t2[0].id, 0)
-    // Bucket exhausted: the cycle stops (take itself is refused)
-    // until refill, with the envelope safe in the outbox.
+    // Bucket exhausted: take (forward work) still moves the
+    // envelope, but nack (backward, cycle-able) is gated until
+    // refill, with the envelope safe in inflight.
     let t3 = hub3.take_for_delivery(c, 0, 0)
-    assert t3.is_empty()
+    assert t3.len() == 1
+    assert !hub3.nack(c, t3[0].id, 0)
+    assert hub3.inflight_len(c) == 1
+    assert hub3.nack(c, t3[0].id, 1000)
     assert hub3.outbox_len(c) == 1
-    let t4 = hub3.take_for_delivery(c, 0, 1000)
-    assert t4.len() == 1
-    assert hub3.nack(c, t4[0].id, 1000)
 }
 
 test "security connect churn per user rate bounded" {
@@ -1923,4 +1922,457 @@ test "security drop oldest net-zero under full global budget" {
     assert d.queued == 1
     let out = hub.drain(id, 0, 0)
     assert out.len() == 1 && out[0].payload == "2"
+}
+
+test "security legitimate ack not blocked by empty ack bucket" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 3
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let taken = hub.take_for_delivery(a, 0, 0)
+    assert taken.len() == 1
+    assert !hub.ack(a, 9999, 0)
+    assert !hub.ack(a, 9998, 0)
+    assert !hub.ack(a, 9997, 0)
+    assert hub.ack(a, taken[0].id, 0)
+    assert hub.inflight_len(a) == 0
+}
+test "security legitimate drain not blocked by empty ack bucket" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 3
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let b = p_id(hub.connect(p_principal("budi", []), 0))
+    assert hub.drain(b, 0, 0).is_empty()
+    assert hub.drain(b, 0, 0).is_empty()
+    assert hub.drain(b, 0, 0).is_empty()
+    let _ = hub.send_to(b, envelope("m", "hi"), 0)
+    assert hub.drain(b, 0, 0).len() == 1
+}
+test "security connect bucket eviction does not reset allowance" {
+    let cfg = default_config()
+    cfg.connect_rate_burst = 1
+    cfg.connect_rate_per_sec = 1
+    cfg.max_connections = 4
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    assert a > 0
+    assert hub.disconnect(a, 0, "churn")
+    assert hub.connect(p_principal("ana", []), 0) is .Err(_)
+    let i: u64 = 0
+    loop {
+        if i >= 1030 { break }
+        let id = p_id(hub.connect(p_principal("u${i}", []), 0))
+        if id > 0 { let _ = hub.disconnect(id, 0, "churn") }
+        i = i + 1
+    }
+    assert hub.connect(p_principal("ana", []), 0) is .Err(_)
+    // A brand-new distinct principal is refused fail-closed while
+    // no bucket has refilled to full; after refill both work.
+    assert hub.connect(p_principal("newcomer", []), 0) is .Err(_)
+    let back = p_id(hub.connect(p_principal("ana", []), 1000))
+    assert back > 0
+    assert hub.disconnect(back, 1000, "bye")
+    assert hub.connect(p_principal("newcomer", []), 1000) is .Ok(_)
+}
+test "security trusted broadcast cross tenant refused in tenant mode" {
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(principal_in_tenant(p_principal("ana", ["join:acme:*"]), "acme"), 0))
+    let b = p_id(hub.connect(principal_in_tenant(p_principal("budi", ["join:globex:*"]), "globex"), 0))
+    assert a > 0 && b > 0
+    assert hub.broadcast(envelope("notice", "hi"), 0) is .Err(_)
+    assert hub.outbox_len(a) == 0 && hub.outbox_len(b) == 0
+    // The tenant-scoped trusted form reaches only its tenant.
+    let d = t_delivery(hub.broadcast_tenant("acme", envelope("notice", "hi"), 0))
+    assert d.queued == 1
+    assert hub.outbox_len(a) == 1 && hub.outbox_len(b) == 0
+    // Replay is tenant-bound: same-named users offline in both
+    // tenants, only the acme one collects the acme broadcast.
+    let hub2 = Hub.with_config(cfg)
+    let acme_ana = principal_in_tenant(principal_with_scopes(principal("ana", "sess-ana-acme"), ["join:acme:*"]), "acme")
+    let globex_ana = principal_in_tenant(principal_with_scopes(principal("ana", "sess-ana-globex"), ["join:globex:*"]), "globex")
+    let a1 = p_id(hub2.connect(acme_ana, 0))
+    let tok_a = p_token(mut hub2, a1, 0)
+    assert hub2.disconnect(a1, 10, "drop")
+    let g1 = p_id(hub2.connect(globex_ana, 20))
+    let tok_g = p_token(mut hub2, g1, 20)
+    assert hub2.disconnect(g1, 30, "drop")
+    let _ = hub2.broadcast_tenant("acme", envelope("notice", "acme only"), 40)
+    let rg = hub2.resume(globex_ana, tok_g, 0, "fedcba9876543210-entropy", 50)
+    assert rg is .Ok(_)
+    if rg is .Ok(v) { assert v.replay.len() == 0 }
+    let ra = hub2.resume(acme_ana, tok_a, 0, "0123456789abcdef-entropy2", 60)
+    assert ra is .Ok(_)
+    if ra is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "acme only"
+    }
+}
+test "security room presence last_seen coarsened" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 123456))
+    let _ = hub.join(a, "room1", 123456)
+    let p = hub.presence("room1")
+    assert p.len() == 1
+    assert p[0].last_seen_ms == 120000
+    let trusted = hub.presence_of("ana")
+    if trusted is .Some(v) { assert v.last_seen_ms == 123456 }
+}
+test "security ack_through future cursor refused" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 2
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let taken = hub.take_for_delivery(a, 0, 0)
+    assert taken.len() == 1
+    assert hub.ack_through(a, 999999, 0) == 0
+    assert hub.inflight_len(a) == 1
+    // Even with the abuse bucket drained by forged acks, the
+    // legitimate cumulative ack still lands.
+    assert !hub.ack(a, 9998, 0)
+    assert hub.ack_through(a, taken[0].id, 0) == 1
+    assert hub.inflight_len(a) == 0
+}
+
+test "security send_to_user_tenant isolates same named user" {
+    let hub = Hub.new()
+    let acme = principal_in_tenant(principal("ana", "sess-ana-acme"), "acme")
+    let globex = principal_in_tenant(principal("ana", "sess-ana-globex"), "globex")
+    let a = p_id(hub.connect(acme, 0))
+    let g = p_id(hub.connect(globex, 0))
+    let a2 = p_id(hub.connect(
+        principal_in_tenant(principal("ana", "sess-ana-acme2"), "acme"), 0,
+    ))
+    assert a > 0 && g > 0 && a2 > 0
+    // A client-set room on the DM must not enrol room members: the
+    // envelope is cleared to a plain user DM.
+    let dm = envelope("dm", "acme secret")
+    dm.room = "acme:room"
+    dm.topic = "acme.topic"
+    let d = t_delivery(hub.send_to_user_tenant("acme", "ana", dm, 10))
+    assert d.queued == 2
+    assert hub.outbox_len(a) == 1 && hub.outbox_len(a2) == 1
+    assert hub.outbox_len(g) == 0
+    let peeked = hub.peek(a, 1)
+    assert peeked.len() == 1
+    assert peeked[0].room == "" && peeked[0].topic == ""
+    // Replay is tenant-bound: both same-named users offline, only
+    // the acme one collects the acme DM.
+    let hub2 = Hub.new()
+    let a1 = p_id(hub2.connect(acme, 0))
+    let tok_a = p_token(mut hub2, a1, 0)
+    assert hub2.disconnect(a1, 10, "drop")
+    let g1 = p_id(hub2.connect(globex, 20))
+    let tok_g = p_token(mut hub2, g1, 20)
+    assert hub2.disconnect(g1, 30, "drop")
+    let _ = hub2.send_to_user_tenant(
+        "acme", "ana", envelope("dm", "acme secret"), 40,
+    )
+    let rg = hub2.resume(globex, tok_g, 0, "fedcba9876543210-entropy", 50)
+    assert rg is .Ok(_)
+    if rg is .Ok(v) { assert v.replay.len() == 0 }
+    let ra = hub2.resume(acme, tok_a, 0, "0123456789abcdef-entropy2", 60)
+    assert ra is .Ok(_)
+    if ra is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "acme secret"
+    }
+}
+test "security send_to_user refused in tenant mode" {
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let acme = principal_in_tenant(
+        principal_with_scopes(principal("ana", "sess-ana-acme"), ["join:acme:*"]),
+        "acme",
+    )
+    let a = p_id(hub.connect(acme, 0))
+    assert a > 0
+    // The user-only form is refused outright in tenant mode, even
+    // with a single-tenant audience: its unbound replay entry could
+    // be collected later by a same-named resume in another tenant.
+    assert hub.send_to_user("ana", envelope("dm", "hi"), 10) is .Err(_)
+    assert hub.outbox_len(a) == 0
+    let d = t_delivery(
+        hub.send_to_user_tenant("acme", "ana", envelope("dm", "hi"), 20),
+    )
+    assert d.queued == 1
+    assert hub.outbox_len(a) == 1
+    // Empty tenant and malformed tenant/user fail closed here.
+    assert hub.send_to_user_tenant("", "ana", envelope("dm", "x"), 30) is .Err(_)
+    assert hub.send_to_user_tenant("bad tenant!", "ana", envelope("dm", "x"), 30) is .Err(_)
+    assert hub.send_to_user_tenant("acme", "", envelope("dm", "x"), 30) is .Err(_)
+    assert hub.send_to_user_tenant("acme", "bad\nuser", envelope("dm", "x"), 30) is .Err(_)
+    // Outside tenant mode an empty tenant addresses untenanted
+    // principals only; a tenanted same-named user does not receive.
+    let hub2 = Hub.new()
+    let plain = p_id(hub2.connect(principal("ana", "sess-ana-plain"), 0))
+    let tenanted = p_id(hub2.connect(acme, 0))
+    let d2 = t_delivery(
+        hub2.send_to_user_tenant("", "ana", envelope("dm", "plain"), 10),
+    )
+    assert d2.queued == 1
+    assert hub2.outbox_len(plain) == 1
+    assert hub2.outbox_len(tenanted) == 0
+}
+
+fn r7_p(user: str, sess: str, tenant: str, scopes: Vec<str>) -> Principal {
+    principal_in_tenant(
+        principal_with_scopes(principal(user, sess), scopes), tenant,
+    )
+}
+
+test "security send_to_from tenant bound scope" {
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let sender = r7_p("ana", "s-a-acme", "acme", ["join:acme:*", "send:acme:budi"])
+    assert principal_can_send(sender, "budi")
+    assert !principal_can_send(sender, "citra")
+    let a = p_id(hub.connect(sender, 0))
+    let b = p_id(hub.connect(r7_p("budi", "s-b-acme", "acme", ["join:acme:*"]), 0))
+    let gb = p_id(hub.connect(r7_p("budi", "s-b-globex", "globex", ["join:globex:*"]), 0))
+    assert a > 0 && b > 0 && gb > 0
+    // Tenant-bound grant reaches the same-tenant user...
+    assert hub.send_to_from(a, b, envelope("dm", "hi"), 10) is .Ok(_)
+    assert hub.outbox_len(b) == 1
+    // ...never the same-named user in another tenant.
+    assert hub.send_to_from(a, gb, envelope("dm", "hi"), 20) is .Err(_)
+    assert hub.outbox_len(gb) == 0
+    // Outside strict mode a bare send:<user> is likewise confined
+    // to the sender's tenant; only explicit send:* crosses.
+    let hub2 = Hub.new()
+    let a2 = p_id(hub2.connect(r7_p("ana", "s-a2-acme", "acme", ["send:budi"]), 0))
+    let gb2 = p_id(hub2.connect(r7_p("budi", "s-b2-globex", "globex", []), 0))
+    assert hub2.send_to_from(a2, gb2, envelope("dm", "hi"), 10) is .Err(_)
+    assert hub2.outbox_len(gb2) == 0
+    let a3 = p_id(hub2.connect(r7_p("citra", "s-c-acme", "acme", ["send:*"]), 0))
+    assert hub2.send_to_from(a3, gb2, envelope("dm", "hi"), 20) is .Ok(_)
+    assert hub2.outbox_len(gb2) == 1
+}
+test "security user only views fail closed in tenant mode" {
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(r7_p("ana", "s-a-acme", "acme", ["join:acme:*"]), 0))
+    let g = p_id(hub.connect(r7_p("ana", "s-a-globex", "globex", ["join:globex:*"]), 0))
+    assert a > 0 && g > 0
+    assert hub.join(a, "acme:room", 0) is .Ok(_)
+    assert hub.join(g, "globex:room", 0) is .Ok(_)
+    // User-only forms fail closed instead of conflating tenants.
+    assert hub.user_connections("ana").is_empty()
+    assert hub.presence_of("ana") is .None
+    assert !hub.is_online("ana")
+    assert !hub.resume_pending("ana")
+    assert hub.disconnect_user("ana", 10, "logout") == 0
+    assert hub.is_connected(a) && hub.is_connected(g)
+    // Tenant forms see exactly one (tenant, user).
+    let acme_ids = hub.user_connections_tenant("acme", "ana")
+    assert acme_ids.len() == 1 && acme_ids[0] == a
+    assert hub.is_online_tenant("acme", "ana")
+    assert hub.is_online_tenant("globex", "ana")
+    let pa = hub.presence_of_tenant("acme", "ana")
+    assert pa is .Some(_)
+    if pa is .Some(v) {
+        assert v.connections.len() == 1 && v.connections[0] == a
+        assert v.rooms.len() == 1 && v.rooms[0] == "acme:room"
+    }
+    // Malformed / empty tenant in strict mode addresses nobody.
+    assert hub.user_connections_tenant("", "ana").is_empty()
+    assert hub.user_connections_tenant("bad tenant!", "ana").is_empty()
+    assert hub.presence_of_tenant("", "ana") is .None
+    assert !hub.is_online_tenant("", "ana")
+    assert hub.disconnect_user_tenant("", "ana", 10, "x") == 0
+    // Tenant disconnect cuts only that tenant's devices.
+    assert hub.disconnect_user_tenant("acme", "ana", 20, "logout") == 1
+    assert !hub.is_connected(a)
+    assert hub.is_connected(g)
+    assert hub.is_online_tenant("globex", "ana")
+    assert !hub.resume_pending_tenant("acme", "ana")
+}
+test "security resume pending tenant isolation" {
+    let hub = Hub.new()
+    let acme = r7_p("ana", "s-a-acme", "acme", ["join:acme:*"])
+    let a = p_id(hub.connect(acme, 0))
+    let tok = p_token(mut hub, a, 0)
+    assert tok.len() > 0
+    assert hub.join(a, "acme:room", 0) is .Ok(_)
+    assert hub.disconnect(a, 10, "drop")
+    // Only the acme (tenant, user) is resume-pending / Away; the
+    // globex same-named user is neither, and no acme room leaks.
+    assert hub.resume_pending_tenant("acme", "ana")
+    assert !hub.resume_pending_tenant("globex", "ana")
+    assert !hub.resume_pending_tenant("", "ana")
+    assert hub.presence_of_tenant("globex", "ana") is .None
+    let pa = hub.presence_of_tenant("acme", "ana")
+    assert pa is .Some(_)
+    if pa is .Some(v) {
+        assert v.status is .Away
+        assert v.rooms.len() == 1 && v.rooms[0] == "acme:room"
+    }
+    // disconnect_user_tenant forgets only its own resume state.
+    let hub2 = Hub.new()
+    let a1 = p_id(hub2.connect(acme, 0))
+    let _ = p_token(mut hub2, a1, 0)
+    assert hub2.disconnect(a1, 10, "drop")
+    let globex = r7_p("ana", "s-a-globex", "globex", ["join:globex:*"])
+    let g1 = p_id(hub2.connect(globex, 20))
+    let _ = p_token(mut hub2, g1, 20)
+    assert hub2.disconnect(g1, 30, "drop")
+    assert hub2.disconnect_user_tenant("acme", "ana", 40, "logout") == 0
+    assert !hub2.resume_pending_tenant("acme", "ana")
+    assert hub2.resume_pending_tenant("globex", "ana")
+}
+test "security per user connection cap is per tenant" {
+    let cfg = default_config()
+    cfg.max_connections_per_user = 1
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(r7_p("ana", "s-a-acme", "acme", []), 0))
+    assert a > 0
+    // Same-named user in another tenant has her own allowance.
+    assert hub.connect(r7_p("ana", "s-a-globex", "globex", []), 0) is .Ok(_)
+    // A second device in the same tenant still hits the cap.
+    assert hub.connect(r7_p("ana", "s-a-acme2", "acme", []), 0) is .Err(_)
+}
+
+test "security send wildcard lookalikes refused strict send star" {
+    // The three real shapes stay valid; lookalikes that would pass
+    // a tenant-bound check yet authorize nobody (or alias a colon
+    // user id) are malformed and refused at connect.
+    assert valid_scope("send:*")
+    assert valid_scope("send:budi")
+    assert valid_scope("send:acme:budi")
+    assert !valid_scope("send:acme:*")
+    assert !valid_scope("send:**")
+    assert !valid_scope("send:*:budi")
+    assert !valid_scope("send:budi:*")
+    assert !valid_scope("send:acme:budi:extra")
+    assert !valid_scope("send::budi")
+    assert !valid_scope("send:acme:")
+    assert !valid_scope("send:acme.budi:citra")
+    let bound = r7_p("ana", "s-wild-acme", "acme", ["send:acme:*"])
+    assert !principal_tenant_scopes_bound(bound)
+    let hub = Hub.new()
+    assert hub.connect(bound, 0) is .Err(_)
+    // Decision: send:* is the one explicit cross-tenant grant in
+    // non-strict mode (see r7 test), and strict tenant mode
+    // refuses it at connect as unbound — no silent widening.
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let strict = Hub.with_config(cfg)
+    assert strict.connect(
+        r7_p("ana", "s-star-acme", "acme", ["send:*"]), 0,
+    ) is .Err(_)
+    assert strict.connect(
+        r7_p("ana", "s-bound-acme", "acme", ["send:acme:budi"]), 0,
+    ) is .Ok(_)
+}
+
+test "security send tenant grant does not alias colon user" {
+    // A tenant-bound grant names exactly one (tenant, user); a
+    // principal whose user id literally is "acme:budi" in another
+    // (or the same) tenant is a different principal and must not
+    // receive the DM.
+    let hub = Hub.new()
+    let globex_sender = p_id(hub.connect(
+        r7_p("ana", "s-alias-g", "globex", ["send:acme:budi"]), 0,
+    ))
+    let alias = p_id(hub.connect(
+        r7_p("acme:budi", "s-alias-target", "globex", []), 0,
+    ))
+    assert hub.send_to_from(
+        globex_sender, alias, envelope("dm", "hi"), 10,
+    ) is .Err(_)
+    assert hub.outbox_len(alias) == 0
+    let acme_sender_p = r7_p(
+        "citra", "s-alias-a", "acme", ["send:acme:budi"],
+    )
+    assert principal_can_send(acme_sender_p, "budi")
+    assert !principal_can_send(acme_sender_p, "acme:budi")
+    assert !principal_can_send(
+        r7_p("ana", "s-alias-g2", "globex", ["send:acme:budi"]),
+        "budi",
+    )
+    let acme_sender = p_id(hub.connect(acme_sender_p, 0))
+    let budi = p_id(hub.connect(
+        r7_p("budi", "s-alias-budi", "acme", []), 0,
+    ))
+    let acme_alias = p_id(hub.connect(
+        r7_p("acme:budi", "s-alias-acme", "acme", []), 0,
+    ))
+    assert hub.send_to_from(
+        acme_sender, budi, envelope("dm", "hi"), 20,
+    ) is .Ok(_)
+    assert hub.outbox_len(budi) == 1
+    assert hub.send_to_from(
+        acme_sender, acme_alias, envelope("dm", "hi"), 30,
+    ) is .Err(_)
+    assert hub.outbox_len(acme_alias) == 0
+}
+
+test "audit dm replay does not leak to same-named user in another tenant" {
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let ana = principal_in_tenant(
+        principal_with_scopes(principal("ana", "s-ana-acme"), ["send:acme:sam"]),
+        "acme",
+    )
+    let sam_acme_p = principal_in_tenant(principal("sam", "s-sam-acme"), "acme")
+    let sam_globex_p = principal_in_tenant(principal("sam", "s-sam-globex"), "globex")
+    let ana_id = p_id(hub.connect(ana, 0))
+    let sam_acme = p_id(hub.connect(sam_acme_p, 0))
+    let sam_globex = p_id(hub.connect(sam_globex_p, 0))
+    assert ana_id > 0 && sam_acme > 0 && sam_globex > 0
+    assert hub.send_to_from(
+        ana_id, sam_acme, envelope("dm", "acme-secret"), 10,
+    ) is .Ok(_)
+    // Drain so only the replay log (not the resume snapshot) holds it.
+    assert hub.drain(sam_acme, 0, 10).len() == 1
+    let tok_acme = p_token(mut hub, sam_acme, 10)
+    let tok_globex = p_token(mut hub, sam_globex, 10)
+    assert hub.disconnect(sam_acme, 20, "drop")
+    assert hub.disconnect(sam_globex, 20, "drop")
+    // Same user name, other tenant: the DM must not replay to globex.
+    let r_globex = hub.resume(
+        sam_globex_p, tok_globex, 0, "fedcba9876543210-entropy", 30,
+    )
+    assert r_globex is .Ok(_)
+    if r_globex is .Ok(v) { assert v.replay.len() == 0 }
+    // The real recipient still collects it on resume.
+    let r_acme = hub.resume(
+        sam_acme_p, tok_acme, 0, "fedcba9876543210-entropy", 40,
+    )
+    assert r_acme is .Ok(_)
+    if r_acme is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "acme-secret"
+    }
+}
+
+test "audit token bucket refill and ttl saturate at end of time" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 2
+    cfg.client_rate_per_sec = 1000000
+    cfg.connect_rate_burst = 1
+    cfg.connect_rate_per_sec = 1000000
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(t_principal("ana"), 0))
+    assert t_bool(hub.set_status(a, .Busy, 0))
+    assert t_bool(hub.set_status(a, .Online, 0))
+    // Bucket empty; a clock jump to near u64::MAX must refill to full
+    // (saturating), not overflow elapsed * rate.
+    let far = 18446744073709551615 - 1
+    assert hub.set_status(a, .Busy, far) is .Ok(_)
+    // Revocation TTL saturates instead of wrapping into the past.
+    let _ = hub.revoke_session("sess-ana", far)
+    assert hub.is_revoked("sess-ana")
+    assert hub.prune_revoked_sessions(far) == 0
+    assert hub.is_revoked("sess-ana")
 }

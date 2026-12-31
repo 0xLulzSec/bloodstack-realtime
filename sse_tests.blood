@@ -19,7 +19,7 @@ test "sse envelope round trip through chunked parser" {
         if i >= block.len() { break }
         let end = i + 7
         if end > block.len() { end = block.len() }
-        let chunk_r = parser.push(block[i..end])
+        let chunk_r = parser.push_at(block[i..end], 1000)
         assert chunk_r is .Ok(_)
         if chunk_r is .Ok(got) {
             for ev in got { events.push(ev.clone()) }
@@ -257,4 +257,192 @@ test "security sse request head parser differentials refused" {
         "POST /events HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
         none, none,
     ) is .Err(_)
+}
+
+test "security sse request head bounded cursor refused" {
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nLast-Event-ID: 999999\r\n\r\n"
+    // Unbounded parsing still succeeds (no hub to bound against)...
+    assert sse_check_request_head(head, [], ["api.example.com"]) is .Ok(_)
+    // ...but the bounded forms refuse a cursor ahead of issued ids.
+    assert sse_check_request_head_bounded(head, [], ["api.example.com"], 42) is .Err(_)
+    assert sse_check_request_head_strict_bounded(head, [], ["api.example.com"], 42) is .Err(_)
+    let ok_head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nLast-Event-ID: 42\r\n\r\n"
+    let checked = sse_check_request_head_bounded(ok_head, [], ["api.example.com"], 42)
+    assert checked is .Ok(_)
+    if checked is .Ok(v) { assert v.last_event_id == 42 }
+}
+
+test "security sse partial block deadline drip does not extend" {
+    let parser = SseParser.new_limited(0, 1000)
+    assert parser.partial_deadline_ms() == 0
+    assert parser.push_at("data: par", 10000) is .Ok(_)
+    assert parser.buffered_bytes() > 0
+    assert parser.partial_deadline_ms() == 11000
+    // Drip bytes inside the deadline do not move it.
+    assert parser.push_at("tial", 10999) is .Ok(_)
+    assert parser.partial_deadline_ms() == 11000
+    // Exactly at the deadline is still allowed; past it the late
+    // terminator does not resurrect the block and the parser poisons.
+    assert parser.push_at("", 11000) is .Ok(_)
+    assert parser.push_at("\n\n", 11001) is .Err(_)
+    assert parser.is_poisoned()
+    assert parser.buffered_bytes() == 0
+    assert parser.push_at("data: x\n\n", 11002) is .Err(_)
+    parser.reset()
+    assert parser.push_at("data: x\n\n", 11003) is .Ok(_)
+    // expire_partial reaps a silent peer without a next chunk.
+    let silent = SseParser.new_limited(0, 1000)
+    assert silent.push_at("data: held", 20000) is .Ok(_)
+    assert !silent.expire_partial(21000)
+    assert silent.expire_partial(21001)
+    assert silent.is_poisoned()
+    assert !silent.expire_partial(22000)
+    // A completed block plus a fresh partial tail restarts the clock
+    // for the tail only.
+    let tail = SseParser.new_limited(0, 1000)
+    assert tail.push_at("data: one\n\ndata: tw", 30000) is .Ok(_)
+    assert tail.partial_deadline_ms() == 31000
+    let done = tail.push_at("o\n\n", 31000)
+    assert done is .Ok(_)
+    if done is .Ok(events) { assert events.len() == 1 }
+    assert tail.partial_deadline_ms() == 0
+}
+test "security sse clockless partial fails closed" {
+    // Default parser carries a deadline: complete blocks pass
+    // clocklessly, partials do not.
+    let parser = SseParser.new(0)
+    assert parser.push("data: whole\n\n") is .Ok(_)
+    assert parser.push("data: par") is .Err(_)
+    assert parser.is_poisoned()
+    // Mixing push_at then clockless push (even completing) is refused.
+    let mixed = SseParser.new_limited(0, 1000)
+    assert mixed.push_at("data: par", 50000) is .Ok(_)
+    assert mixed.push("tial\n\n") is .Err(_)
+    assert mixed.is_poisoned()
+    // push_at with a zero clock is the same clockless refusal.
+    let zero = SseParser.new_limited(0, 1000)
+    assert zero.push_at("data: par", 0) is .Err(_)
+    // Explicit zero deadline keeps clockless partials available.
+    let open = SseParser.new_limited(0, 0)
+    assert open.push("data: par") is .Ok(_)
+    assert open.partial_deadline_ms() == 0
+    assert !open.expire_partial(999999999)
+    let done = open.push("tial\n\n")
+    assert done is .Ok(_)
+    if done is .Ok(events) { assert events.len() == 1 }
+    // A regressed clock is clamped and cannot extend the deadline.
+    let regressed = SseParser.new_limited(0, 1000)
+    assert regressed.push_at("data: par", 60000) is .Ok(_)
+    assert regressed.push_at("tial", 50000) is .Ok(_)
+    assert regressed.partial_deadline_ms() == 61000
+    assert regressed.push_at("\n\n", 61001) is .Err(_)
+    // A caller deadline above the ceiling is clamped to 1 h.
+    let clamped = SseParser.new_limited(0, 999999999)
+    assert clamped.push_at("data: par", 100000) is .Ok(_)
+    assert clamped.partial_deadline_ms() == 3700000
+}
+
+test "sse parser max event bytes clamped" {
+    // A fat-fingered / config-derived cap must not become an
+    // unbounded buffer: above the ceiling it clamps to 64 MiB,
+    // 0 selects the 1 MiB default, small caps pass through.
+    assert SseParser.new(18446744073709551615).event_cap_bytes()
+        == SSE_MAX_EVENT_BYTES
+    assert SseParser.new_limited(18446744073709551615, 0)
+        .event_cap_bytes() == SSE_MAX_EVENT_BYTES
+    assert SseParser.new(SSE_MAX_EVENT_BYTES + 1).event_cap_bytes()
+        == SSE_MAX_EVENT_BYTES
+    assert SseParser.new(0).event_cap_bytes()
+        == SSE_DEFAULT_MAX_EVENT_BYTES
+    assert SseParser.new(123).event_cap_bytes() == 123
+}
+
+test "security sse idle silence reaped heartbeat is activity" {
+    // One complete block then silence: the partial deadline never
+    // fires (buffer empty), so the idle deadline must reap it.
+    let parser = SseParser.new(0)
+    assert parser.idle_limit_ms() == SSE_DEFAULT_IDLE_TIMEOUT_MS
+    assert parser.idle_deadline_ms() == 0
+    assert parser.push_at("data: one\n\n", 10000) is .Ok(_)
+    assert parser.idle_deadline_ms() == 100000
+    assert !parser.expire_idle(100000)
+    // A heartbeat comment exactly at the deadline is activity and
+    // moves the idle clock; checking expiry did not.
+    assert parser.push_at(sse_heartbeat(), 100000) is .Ok(_)
+    assert parser.idle_deadline_ms() == 190000
+    assert !parser.expire_idle(190000)
+    assert parser.expire_idle(190001)
+    assert parser.is_poisoned()
+    assert parser.push_at("data: two\n\n", 190002) is .Err(_)
+    parser.reset()
+    assert parser.idle_deadline_ms() == 0
+    assert parser.push_at("data: two\n\n", 200000) is .Ok(_)
+}
+
+test "security sse idle late chunk empty tick clockless mixing" {
+    // An empty chunk is a timer tick, not activity: it neither
+    // moves the deadline nor survives past it.
+    let tick = SseParser.new_full(0, 1000, 5000)
+    assert tick.idle_limit_ms() == 5000
+    assert tick.push_at("data: one\n\n", 1000) is .Ok(_)
+    assert tick.push_at("", 6000) is .Ok(_)
+    assert tick.idle_deadline_ms() == 6000
+    assert tick.push_at("", 6001) is .Err(_)
+    assert tick.is_poisoned()
+    // A late data chunk does not resurrect a silent stream.
+    let late = SseParser.new_full(0, 1000, 5000)
+    assert late.push_at("data: one\n\n", 1000) is .Ok(_)
+    assert late.push_at("data: two\n\n", 6001) is .Err(_)
+    assert late.is_poisoned()
+    // Once activity is clock-stamped, clockless chunks fail
+    // closed instead of bypassing the idle bound.
+    let mixed = SseParser.new(0)
+    assert mixed.push_at("data: one\n\n", 1000) is .Ok(_)
+    assert mixed.push("data: two\n\n") is .Err(_)
+    assert mixed.is_poisoned()
+    // Explicit zero idle deadline opts out; above-ceiling clamps.
+    let open = SseParser.new_full(0, 0, 0)
+    assert open.idle_limit_ms() == 0
+    assert open.push_at("data: one\n\n", 1000) is .Ok(_)
+    assert open.idle_deadline_ms() == 0
+    assert !open.expire_idle(999999999)
+    assert open.push_at("data: two\n\n", 999999999) is .Ok(_)
+    assert SseParser.new_full(0, 0, 999999999).idle_limit_ms()
+        == SSE_MAX_IDLE_TIMEOUT_MS
+    assert SseParser.new_limited(0, 1000).idle_limit_ms()
+        == SSE_DEFAULT_IDLE_TIMEOUT_MS
+}
+
+test "audit sse encode preserves multibyte utf8" {
+    let encoded = sse_encode("msg", "7", "héllo 🌍\nsegunda línea — ünïcode")
+    assert encoded is .Ok(_)
+    if encoded is .Ok(v) {
+        assert v == "id: 7\nevent: msg\ndata: héllo 🌍\ndata: segunda línea — ünïcode\n\n"
+        let parser = SseParser.new(0)
+        let events = parser.push(v)
+        assert events is .Ok(_)
+        if events is .Ok(evs) {
+            assert evs.len() == 1
+            assert evs[0].data == "héllo 🌍\nsegunda línea — ünïcode"
+        }
+    }
+    // Lone-CR line split with multibyte text on both sides.
+    let cr = sse_encode("", "", "αβ\rγδ")
+    assert cr is .Ok(_)
+    if cr is .Ok(v) { assert v == "data: αβ\ndata: γδ\n\n" }
+}
+
+test "audit sse bare cr smuggling and unterminated head refused" {
+    let none = Vec.new<str>()
+    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
+    assert sse_check_request_head(
+        "${base}X-Test: a\rCookie: session=evil\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Last-Event-ID: 5\r\n", none, none,
+    ) is .Err(_)
+    assert sse_last_event_id(
+        "${base}X-Test: a\rLast-Event-ID: 999\r\n\r\n",
+    ) is .Err(_)
+    assert sse_check_request_head("${base}\r\n", none, none) is .Ok(_)
 }

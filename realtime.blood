@@ -31,7 +31,21 @@ namespace bloodstack_realtime
 // sender in a decoded client envelope never reaches a recipient. The
 // remaining send paths (send_to, send_to_user, broadcast,
 // broadcast_room, publish) are trusted server operations: never
-// forward a raw client envelope through them.
+// forward a raw client envelope through them. Trusted broadcast
+// crosses tenants by design (it is the server speaking to everyone);
+// with require_tenant_scoped_principals it is refused when the
+// audience spans tenants — use broadcast_tenant for tenant traffic.
+// send_to_user is likewise user-only and cross-tenant (a same-named
+// user in another tenant receives it, live and on resume); under
+// require_tenant_scoped_principals it is refused outright, because
+// its replay entry names only the user and a same-named resume under
+// another tenant could collect it later — use send_to_user_tenant.
+// The same applies to every user-only view/action — disconnect_user,
+// presence_of, user_connections, resume_pending, is_online: outside
+// strict mode they conflate a same-named user across tenants (all
+// devices cut, rooms merged, resume state leaked); under
+// require_tenant_scoped_principals they fail closed (0 / None /
+// empty / false) and the *_tenant forms address one (tenant, user).
 //
 // Scaling: lookups never scan the connection table. Connections,
 // rooms, users, sessions and revoked sessions live in hash indexes,
@@ -114,7 +128,15 @@ pub fn parse_status(s: str) -> Result<PresenceStatus, str> {
 //                          (subscribe:chat.# covers chat.*.messages;
 //                          subscribe:# covers everything)
 //   publish:<pattern>      publish_from to topics matching the pattern
-//   send:<user>            send_to_from to that user (send:* = anyone)
+//   send:<user>            send_to_from to that user in the sender's
+//                          tenant; send:<tenant>:<user> is the
+//                          tenant-bound spelling of the same grant;
+//                          send:* = anyone, the one explicit
+//                          cross-tenant grant (refused at connect
+//                          under require_tenant_scoped_principals).
+//                          Wildcard lookalikes (send:acme:*,
+//                          send:**, send:acme:budi:extra) are
+//                          malformed and refused, never dead grants
 //   broadcast:*            broadcast_except to every connection
 //
 // Mint tenant-scoped grants in the auth layer (e.g. join:acme:*,
@@ -200,7 +222,29 @@ pub fn valid_scope(scope: str) -> bool {
         return valid_pattern(value)
     }
     if kind == "send" {
-        return value == "*" || rt_valid_user(value)
+        // Exactly three shapes: send:* (anyone), send:<user> (bare,
+        // sender's tenant), send:<tenant>:<user> (tenant-bound).
+        // A `*` anywhere else (send:acme:*, send:**, send:*:budi)
+        // is a wildcard lookalike that would otherwise pass the
+        // tenant-bound check yet authorize nobody — a typo that
+        // looks like a tenant-wide DM grant. Refuse it at connect
+        // so it fails closed loudly instead of silently. A second
+        // colon is likewise refused: user ids may contain `:`, but
+        // such a user cannot be named by a specific grant (the
+        // spelling is reserved for the tenant-bound form, so
+        // send:acme:budi can never alias a user literally named
+        // "acme:budi"); reach them via send:* or a trusted send.
+        if value == "*" { return true }
+        if value.contains("*") { return false }
+        let colon = rt_find_byte(value, 58)
+        if colon < 0 { return rt_valid_user(value) }
+        let tenant = value[0..colon.to_u64()]
+        let user = value[colon.to_u64() + 1..value.len()]
+        if user.contains(":") { return false }
+        // Tenant prefix is one name segment (no `.` separator), so
+        // the split is exact and cannot alias another tenant.
+        return valid_name(tenant) && !tenant.contains(".")
+            && rt_valid_user(user)
     }
     if kind == "broadcast" {
         return value == "*"
@@ -268,7 +312,63 @@ pub fn principal_can_publish(p: Principal, topic: str) -> bool {
 }
 
 pub fn principal_can_send(p: Principal, user: str) -> bool {
-    rt_scopes_allow(p.scopes, "send", user)
+    // Mirror rt_send_scope_allows for a target in the principal's
+    // own tenant: send:* reaches anyone, send:<user> reaches that
+    // user, and send:<tenant>:<user> reaches that user only when
+    // <tenant> is the principal's own tenant. In particular a
+    // tenant-bound grant never matches a user literally named
+    // "<tenant>:<user>", and another tenant's bound grant matches
+    // nobody here. The hub additionally binds the target
+    // connection's tenant at send_to_from time.
+    for scope in p.scopes {
+        let parts = rt_scope_parts(scope)
+        if parts.0 != "send" { continue }
+        let value = parts.1
+        if value == "*" { return true }
+        if value.contains("*") { continue }
+        let colon = rt_find_byte(value, 58)
+        if colon < 0 {
+            if value == user { return true }
+        } else if !p.tenant.is_empty() && !user.contains(":")
+            && value == "${p.tenant}:${user}" {
+            return true
+        }
+    }
+    false
+}
+
+// Does a send grant authorize a DM from a sender in `sender_tenant`
+// to `target_user` on a connection in `target_tenant`? User names
+// are not tenant-qualified, so a bare send:<user> (or the
+// tenant-bound send:<tenant>:<user>) must never reach a same-named
+// user in another tenant: both forms authorize only a target in the
+// sender's own tenant. send:* is the one explicit global grant
+// (minting it is the auth layer's deliberate cross-tenant choice;
+// strict tenant mode refuses it at connect as unbound).
+fn rt_send_scope_allows(scopes: Vec<str>, sender_tenant: str, target_tenant: str, target_user: str) -> bool {
+    for scope in scopes {
+        let parts = rt_scope_parts(scope)
+        if parts.0 != "send" { continue }
+        let value = parts.1
+        if value == "*" { return true }
+        if value.contains("*") { continue }
+        if target_tenant != sender_tenant { continue }
+        let colon = rt_find_byte(value, 58)
+        if colon < 0 {
+            // Bare send:<user>: that user in the sender's tenant.
+            if value == target_user { return true }
+        } else if !sender_tenant.is_empty()
+            && !target_user.contains(":")
+            && value == "${sender_tenant}:${target_user}" {
+            // Tenant-bound send:<tenant>:<user>: only when the
+            // named tenant is the sender's (and hence target's)
+            // tenant and the suffix is the target user. It never
+            // matches a user literally named "<tenant>:<user>"
+            // in this or any other tenant.
+            return true
+        }
+    }
+    false
 }
 
 pub fn principal_can_broadcast(p: Principal) -> bool {
@@ -285,7 +385,7 @@ pub fn principal_can_broadcast(p: Principal) -> bool {
 //   join:<tenant> / join:<tenant>:<room> / join:<tenant>:*
 //   subscribe:<tenant> / subscribe:<tenant>.<pattern>
 //   publish:<tenant> / publish:<tenant>.<pattern>
-//   send:<tenant>:<user>   (user ids must be tenant-prefixed)
+//   send:<tenant>:<user>   (bare user id, tenant-qualified grant)
 //
 // `broadcast:*` is never tenant-bound (it reaches every tenant on the
 // hub; use a tenant room/topic instead), and neither are `join:*`,
@@ -742,12 +842,38 @@ struct ResumeState {
     gone: bool
 }
 
+// One replay recipient, tenant-qualified: user names are not unique
+// across tenants, so a bare user name here would let a same-named
+// user in another tenant collect this envelope on resume (a DM leak
+// even under require_tenant_scoped_principals). `any_tenant` is set
+// only by the explicitly cross-tenant trusted send_to_user path
+// (refused under strict tenant mode); every other recipient names
+// the exact tenant of the connection/snapshot it was targeted at.
+struct ReplayRecipient {
+    tenant: str
+    user: str
+    any_tenant: bool
+}
+
+fn rt_recipient(tenant: str, user: str) -> ReplayRecipient {
+    ReplayRecipient { tenant: tenant.clone(), user: user.clone(), any_tenant: false }
+}
+
+fn rt_recipient_key(r: ReplayRecipient) -> str {
+    if r.any_tenant { "*:${r.user}" } else { "${r.tenant.len()}:${r.tenant}:${r.user}" }
+}
+
 // One replay-log entry: the envelope plus the users it was targeted
 // at, so resume can return exactly what a user missed.
 struct ReplayEntry {
     envelope: Envelope
-    recipients: Vec<str>
+    recipients: Vec<ReplayRecipient>
     bytes: u64
+    // Tenant restriction for broadcast_tenant replay: recipient user
+    // names are not tenant-qualified, so a same-named user resuming
+    // under another tenant must not collect this entry.
+    tenant: str
+    tenant_bound: bool
 }
 
 // A client message id already accepted, for duplicate suppression.
@@ -764,6 +890,9 @@ struct ConnectBucket {
     key: str
     tokens_milli: u64
     last_ms: u64
+    // Tombstone left by a full-bucket eviction (see
+    // connect_rate_consume); compacted away amortized.
+    gone: bool
 }
 
 pub struct Hub {
@@ -820,6 +949,7 @@ pub struct Hub {
     tenant_open: Map<str, u64>
     connect_buckets: Vec<ConnectBucket>
     connect_buckets_head: u64
+    connect_buckets_gone: u64
     connect_bucket_pos: Map<str, u64>
     connect_rate_bypass: bool
     next_connection_id: u64
@@ -1001,6 +1131,32 @@ pub fn topic_matches(pattern: str, topic: str) -> bool {
 
 fn rt_elapsed(now_ms: u64, then_ms: u64) -> u64 {
     if now_ms >= then_ms { now_ms - then_ms } else { 0 }
+}
+
+// Saturating add for deadline/TTL arithmetic: a now_ms near u64::MAX
+// (or a huge configured TTL/timeout) must saturate at the end of
+// representable time, never wrap into the past (which would expire a
+// revocation/heartbeat instantly) or overflow-panic.
+fn rt_saturating_add(a: u64, b: u64) -> u64 {
+    if b > std.u64.MAX - a { std.u64.MAX } else { a + b }
+}
+
+// Token-bucket refill capped at capacity without ever computing
+// elapsed * rate unbounded: elapsed can be ~u64::MAX after a clock
+// jump, and the naive product overflowed (panic/wrap to a near-empty
+// bucket). Once elapsed refills the missing tokens the bucket is
+// simply full; below that, elapsed * rate <= missing + rate, and
+// capacity/rate are config-clamped (<= 1e9 milli / 1e6), so the
+// product is small.
+fn rt_refill(tokens: u64, elapsed_ms: u64, rate_per_sec: u64, capacity: u64) -> u64 {
+    if tokens >= capacity { return capacity }
+    if rate_per_sec == 0 || elapsed_ms == 0 { return tokens }
+    let missing = capacity - tokens
+    // Milliseconds needed to refill `missing` milli-tokens.
+    let needed_ms = missing / rate_per_sec
+        + if missing % rate_per_sec == 0 { 0 } else { 1 }
+    if elapsed_ms >= needed_ms { return capacity }
+    tokens + elapsed_ms * rate_per_sec
 }
 
 fn rt_contains_str(xs: Vec<str>, want: str) -> bool {
@@ -1442,6 +1598,7 @@ pub fn Hub.with_config(cfg: Config) -> Hub {
         tenant_open: Map.new<str, u64>(),
         connect_buckets: Vec.new<ConnectBucket>(),
         connect_buckets_head: 0,
+        connect_buckets_gone: 0,
         connect_bucket_pos: Map.new<str, u64>(),
         connect_rate_bypass: false,
         next_connection_id: 1,
@@ -1884,9 +2041,10 @@ priv fn Hub.rate_consume_cost(mut h: Hub, idx: u64, now_ms: u64, cost: u64) -> R
     let tokens = c.rate_tokens_milli
     if now_ms > c.rate_last_ms {
         // milli-tokens per millisecond == tokens per second.
-        let refill = (now_ms - c.rate_last_ms) * h.cfg.client_rate_per_sec
-        tokens = tokens + refill
-        if tokens > capacity { tokens = capacity }
+        tokens = rt_refill(
+            tokens, now_ms - c.rate_last_ms,
+            h.cfg.client_rate_per_sec, capacity,
+        )
         c.rate_last_ms = now_ms
     }
     if tokens < cost * 1000 {
@@ -1904,20 +2062,24 @@ priv fn Hub.rate_consume_cost(mut h: Hub, idx: u64, now_ms: u64, cost: u64) -> R
 // bucket, same configured rate). Successful ack/drain/take work is
 // self-limiting — it can only retire envelopes that were actually
 // queued, so it is not charged and legitimate transport throughput
-// is never throttled. What is charged is the unbounded work: forged
-// or duplicate acks (each scans the inflight window), empty
-// drain/take polls, and nack/requeue cycles (the same envelope can
-// bounce forever). Callers first ask ack_rate_available (refused
-// work is not even scanned), then ack_rate_charge on a no-op or a
-// nack/requeue.
+// is never throttled — and never gated on the bucket either: an
+// empty bucket drained by forged acks must not block the legitimate
+// ack/drain/take that retires state until refill (that turned the
+// abuse bucket into a transport self-DoS). What is charged is the
+// unbounded work: forged or duplicate acks, empty drain/take polls,
+// and nack/requeue cycles (the same envelope can bounce forever).
+// A forged-ack membership pre-check scans envelope ids only (no
+// clone, window capped by inflight_max_messages) before the charge;
+// nack/requeue are backward, cycle-able moves and stay gated —
+// retry after refill, the envelope stays safely inflight.
 priv fn Hub.ack_rate_refill(mut h: Hub, idx: u64, now_ms: u64) -> u64 {
     let capacity = h.cfg.client_rate_burst * 1000
     let tokens = h.conns[idx].ack_rate_tokens_milli
     if now_ms > h.conns[idx].ack_rate_last_ms {
-        let refill = (now_ms - h.conns[idx].ack_rate_last_ms)
-            * h.cfg.client_rate_per_sec
-        tokens = tokens + refill
-        if tokens > capacity { tokens = capacity }
+        tokens = rt_refill(
+            tokens, now_ms - h.conns[idx].ack_rate_last_ms,
+            h.cfg.client_rate_per_sec, capacity,
+        )
         h.conns[idx].ack_rate_last_ms = now_ms
         h.conns[idx].ack_rate_tokens_milli = tokens
     }
@@ -1942,9 +2104,15 @@ priv fn Hub.ack_rate_charge(mut h: Hub, idx: u64, now_ms: u64) {
 // Connect-churn bucket for one (tenant, user): one token per fresh
 // connect, retained across disconnect. The store is capped at
 // max(1024, max_connections) entries (16384 when connections are
-// unlimited, ceiling 65536); past the cap the oldest buckets are
-// evicted, which only resets that principal's allowance — memory
-// stays bounded under distinct-principal churn.
+// unlimited, ceiling 65536). Eviction must never reset an allowance:
+// only a bucket that has refilled to full may be evicted (a fresh
+// bucket for that principal would grant exactly the same tokens),
+// scanning the oldest 128 live buckets. When none is full, a new
+// distinct principal is refused (fail closed, counted) instead of
+// evicting a depleted bucket — otherwise distinct-principal churn
+// could evict the attacker's own spent bucket and mint a fresh
+// burst. Existing principals are never affected; the refusal lifts
+// as buckets refill (burst/rate seconds at most).
 priv fn Hub.connect_rate_consume(mut h: Hub, p: Principal, now_ms: u64) -> Result<bool, str> {
     if h.connect_rate_bypass { return .Ok(true) }
     let key = "${p.tenant.len()}:${p.tenant}:${p.user}"
@@ -1954,61 +2122,108 @@ priv fn Hub.connect_rate_consume(mut h: Hub, p: Principal, now_ms: u64) -> Resul
     match found {
         .Some(v) => { at = v },
         .None => {
+            let cap = h.cfg.max_connections
+            if cap == 0 { cap = 16384 }
+            if cap < 1024 { cap = 1024 }
+            if cap > 65536 { cap = 65536 }
+            let live = h.connect_buckets.len()
+                - h.connect_buckets_head - h.connect_buckets_gone
+            if live >= cap {
+                // Find a full (fully refilled) bucket among the
+                // oldest live entries; only that eviction is free.
+                let evicted = false
+                let scanned: u64 = 0
+                let i = h.connect_buckets_head
+                loop {
+                    if i >= h.connect_buckets.len() { break }
+                    if scanned >= 128 { break }
+                    let old = h.connect_buckets[i]
+                    i = i + 1
+                    if old.gone { continue }
+                    scanned = scanned + 1
+                    let eff = old.tokens_milli
+                    if now_ms > old.last_ms {
+                        eff = rt_refill(
+                            eff, now_ms - old.last_ms,
+                            h.cfg.connect_rate_per_sec, capacity,
+                        )
+                    }
+                    if eff >= capacity {
+                        let slot = h.connect_bucket_pos.lookup(
+                            old.key.clone(),
+                        )
+                        if slot is .Some(v) && v == i - 1 {
+                            let _ = h.connect_bucket_pos.remove(
+                                old.key.clone(),
+                            )
+                        }
+                        h.connect_buckets[i - 1].gone = true
+                        h.connect_buckets_gone =
+                            h.connect_buckets_gone + 1
+                        evicted = true
+                        break
+                    }
+                }
+                if !evicted {
+                    h.rate_limited_total = h.rate_limited_total + 1
+                    return .Err("connect rate limit exceeded")
+                }
+                // Advance the head over tombstones; compact when
+                // tombstones dominate so the Vec stays bounded.
+                loop {
+                    if h.connect_buckets_head
+                        >= h.connect_buckets.len() {
+                        break
+                    }
+                    if !h.connect_buckets[h.connect_buckets_head].gone {
+                        break
+                    }
+                    h.connect_buckets_head =
+                        h.connect_buckets_head + 1
+                    h.connect_buckets_gone =
+                        h.connect_buckets_gone - 1
+                }
+                if h.connect_buckets_head + h.connect_buckets_gone
+                    >= 1024
+                    && (h.connect_buckets_head
+                        + h.connect_buckets_gone) * 2
+                        >= h.connect_buckets.len() {
+                    let kept = Vec.new<ConnectBucket>()
+                    let pos = Map.new<str, u64>()
+                    let j = h.connect_buckets_head
+                    loop {
+                        if j >= h.connect_buckets.len() { break }
+                        if !h.connect_buckets[j].gone {
+                            pos.insert(
+                                h.connect_buckets[j].key.clone(),
+                                kept.len(),
+                            )
+                            kept.push(h.connect_buckets[j].clone())
+                        }
+                        j = j + 1
+                    }
+                    h.connect_buckets = kept
+                    h.connect_bucket_pos = pos
+                    h.connect_buckets_head = 0
+                    h.connect_buckets_gone = 0
+                }
+            }
             at = h.connect_buckets.len()
             h.connect_buckets.push(ConnectBucket {
                 key: key.clone(),
                 tokens_milli: capacity,
                 last_ms: now_ms,
+                gone: false,
             })
             h.connect_bucket_pos.insert(key.clone(), at)
-            let cap = h.cfg.max_connections
-            if cap == 0 { cap = 16384 }
-            if cap < 1024 { cap = 1024 }
-            if cap > 65536 { cap = 65536 }
-            loop {
-                if h.connect_buckets.len() - h.connect_buckets_head
-                    <= cap {
-                    break
-                }
-                if h.connect_buckets_head >= h.connect_buckets.len() {
-                    break
-                }
-                let old = h.connect_buckets[h.connect_buckets_head]
-                let slot = h.connect_bucket_pos.lookup(
-                    old.key.clone(),
-                )
-                if slot is .Some(v) && v == h.connect_buckets_head {
-                    let _ = h.connect_bucket_pos.remove(old.key.clone())
-                }
-                h.connect_buckets_head = h.connect_buckets_head + 1
-            }
-            if h.connect_buckets_head >= 1024
-                && h.connect_buckets_head * 2
-                    >= h.connect_buckets.len() {
-                let kept = Vec.new<ConnectBucket>()
-                let pos = Map.new<str, u64>()
-                let i = h.connect_buckets_head
-                loop {
-                    if i >= h.connect_buckets.len() { break }
-                    pos.insert(
-                        h.connect_buckets[i].key.clone(), kept.len(),
-                    )
-                    kept.push(h.connect_buckets[i].clone())
-                    i = i + 1
-                }
-                h.connect_buckets = kept
-                h.connect_bucket_pos = pos
-                h.connect_buckets_head = 0
-                at = h.connect_bucket_pos.lookup(key.clone()) ?? 0
-            }
         },
     }
     let tokens = h.connect_buckets[at].tokens_milli
     if now_ms > h.connect_buckets[at].last_ms {
-        let refill = (now_ms - h.connect_buckets[at].last_ms)
-            * h.cfg.connect_rate_per_sec
-        tokens = tokens + refill
-        if tokens > capacity { tokens = capacity }
+        tokens = rt_refill(
+            tokens, now_ms - h.connect_buckets[at].last_ms,
+            h.cfg.connect_rate_per_sec, capacity,
+        )
         h.connect_buckets[at].last_ms = now_ms
     }
     if tokens < 1000 {
@@ -2102,7 +2317,11 @@ pub fn Hub.connect(mut h: Hub, p: Principal, now_ms: u64) -> Result<u64, str> {
         && h.open_count_n + h.closed_count_n >= h.cfg.max_connections {
         return .Err("connection limit reached")
     }
-    if h.user_connections(p.user).len() >= h.cfg.max_connections_per_user {
+    // Per-(tenant, user): a same-named user in another tenant must
+    // not consume this principal's device allowance (cross-tenant
+    // fairness/DoS), mirroring the per-(tenant,user) churn bucket.
+    if h.user_connections_tenant(p.tenant.clone(), p.user.clone()).len()
+        >= h.cfg.max_connections_per_user {
         return .Err("per-user connection limit reached")
     }
     if h.cfg.max_connections_per_tenant > 0 {
@@ -2204,7 +2423,7 @@ pub fn Hub.prune_revoked_sessions(mut h: Hub, now_ms: u64) -> u64 {
 // token compromise; a fresh login mints a new session id.
 pub fn Hub.revoke_session(mut h: Hub, session_id: str, now_ms: u64) -> u64 {
     h.revoke_session_until(
-        session_id, now_ms, now_ms + h.cfg.revoked_session_ttl_ms,
+        session_id, now_ms, rt_saturating_add(now_ms, h.cfg.revoked_session_ttl_ms),
     )
 }
 
@@ -2260,23 +2479,63 @@ pub fn Hub.revoke_session_until(mut h: Hub, session_id: str, now_ms: u64, expire
 }
 
 // Disconnect every connection of a user (all devices) without
-// revoking their sessions. Returns how many were cut.
+// revoking their sessions. Returns how many were cut. User-only
+// and cross-tenant by design: a same-named user in another tenant
+// is cut too, and their resume state forgotten. Under
+// require_tenant_scoped_principals it fails closed (cuts nothing,
+// returns 0) — use disconnect_user_tenant.
 pub fn Hub.disconnect_user(mut h: Hub, user: str, now_ms: u64, reason: str) -> u64 {
     let now_ms = h.guard_now(now_ms)
-    let targets = h.user_connections(user)
+    if h.cfg.require_tenant_scoped_principals { return 0 }
+    h.disconnect_user_scoped("", user, now_ms, reason, false)
+}
+
+// Disconnect every connection of one (tenant, user) only, without
+// revoking sessions; a same-named user in another tenant keeps
+// their devices and resume state. An empty tenant addresses
+// untenanted principals only (refused, returning 0, under
+// require_tenant_scoped_principals); a malformed tenant cuts
+// nothing.
+pub fn Hub.disconnect_user_tenant(mut h: Hub, tenant: str, user: str, now_ms: u64, reason: str) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    if !rt_tenant_arg_ok(h, tenant) { return 0 }
+    h.disconnect_user_scoped(tenant, user, now_ms, reason, true)
+}
+
+priv fn Hub.disconnect_user_scoped(mut h: Hub, tenant: str, user: str, now_ms: u64, reason: str, tenant_bound: bool) -> u64 {
+    let targets = if tenant_bound {
+        h.user_connections_tenant(tenant.clone(), user.clone())
+    } else {
+        h.user_connections_all(user.clone())
+    }
     let cut: u64 = 0
     for id in targets {
         if h.disconnect(id, now_ms, reason) { cut = cut + 1 }
     }
     // Cutting every device (e.g. logout) must not be undone by a
     // resume token issued earlier. (Disconnecting above may have
-    // snapshotted fresh resume state; forget it too.)
+    // snapshotted fresh resume state; forget it too — only this
+    // tenant's, when tenant-bound.)
     let slots = h.resume_by_user.lookup(user.clone()) ?? Vec.new<u64>()
     for at in slots {
+        if tenant_bound && h.resume_sessions[at].tenant != tenant {
+            continue
+        }
         h.resume_forget(at)
     }
     h.resume_compact()
     cut
+}
+
+// Shared validation for the *_tenant forms: a malformed tenant is
+// never addressable, and an empty tenant (untenanted principals)
+// is refused under require_tenant_scoped_principals, where every
+// principal is tenanted.
+fn rt_tenant_arg_ok(h: Hub, tenant: str) -> bool {
+    if tenant.is_empty() {
+        return !h.cfg.require_tenant_scoped_principals
+    }
+    valid_name(tenant)
 }
 
 // Guard for client-originated operations: the connection must exist,
@@ -2571,11 +2830,30 @@ pub fn Hub.prune_resume_sessions(mut h: Hub, now_ms: u64) -> u64 {
     pruned
 }
 
+// User-only and cross-tenant by design: true when a same-named
+// user in ANY tenant is resume-pending, which leaks that user's
+// reconnect state across tenants. Under
+// require_tenant_scoped_principals it fails closed (false) — use
+// resume_pending_tenant.
 pub fn Hub.resume_pending(h: Hub, user: str) -> bool {
+    if h.cfg.require_tenant_scoped_principals { return false }
+    h.resume_pending_scoped("", user, false)
+}
+
+// Resume-pending for one (tenant, user) only. Empty tenant =
+// untenanted principals only (false under strict tenant mode);
+// malformed tenant is false.
+pub fn Hub.resume_pending_tenant(h: Hub, tenant: str, user: str) -> bool {
+    if !rt_tenant_arg_ok(h, tenant) { return false }
+    h.resume_pending_scoped(tenant, user, true)
+}
+
+priv fn Hub.resume_pending_scoped(h: Hub, tenant: str, user: str, tenant_bound: bool) -> bool {
     let slots = h.resume_by_user.lookup(user.clone()) ?? Vec.new<u64>()
     for at in slots {
         let snap = h.resume_sessions[at]
         if snap.gone { continue }
+        if tenant_bound && snap.tenant != tenant { continue }
         if rt_elapsed(h.last_now_ms, snap.disconnected_at_ms)
             <= h.cfg.resume_grace_ms {
             return true
@@ -2711,7 +2989,14 @@ pub fn Hub.resume(mut h: Hub, p: Principal, token: str, last_seen_id: u64, entro
         let entry = h.replay[replay_i]
         replay_i = replay_i + 1
         if entry.envelope.id <= cursor { continue }
-        if !rt_contains_str(entry.recipients, p.user) { continue }
+        if entry.tenant_bound && entry.tenant != p.tenant { continue }
+        let targeted = false
+        for r in entry.recipients {
+            if r.user == p.user && (r.any_tenant || r.tenant == p.tenant) {
+                targeted = true
+            }
+        }
+        if !targeted { continue }
         if !rt_replay_authorized(p.scopes, entry.envelope) {
             withheld = withheld + 1
             continue
@@ -2867,8 +3152,37 @@ pub fn Hub.all_connections(h: Hub) -> Vec<Connection> {
     out
 }
 
-pub fn Hub.user_connections(h: Hub, user: str) -> Vec<u64> {
+// Raw user index, every tenant. Internal callers that must see
+// all of a user's connections (trusted cross-tenant paths already
+// gated elsewhere) use this; public callers get the gated forms.
+priv fn Hub.user_connections_all(h: Hub, user: str) -> Vec<u64> {
     h.user_pos.lookup(user) ?? Vec.new<u64>()
+}
+
+// Connection ids for a user. User-only and cross-tenant by design:
+// ids of a same-named user in another tenant are included. Under
+// require_tenant_scoped_principals it fails closed (empty) — use
+// user_connections_tenant.
+pub fn Hub.user_connections(h: Hub, user: str) -> Vec<u64> {
+    if h.cfg.require_tenant_scoped_principals {
+        return Vec.new<u64>()
+    }
+    h.user_connections_all(user)
+}
+
+// Connection ids for one (tenant, user) only. Empty tenant =
+// untenanted principals only (empty under strict tenant mode);
+// malformed tenant is empty.
+pub fn Hub.user_connections_tenant(h: Hub, tenant: str, user: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !rt_tenant_arg_ok(h, tenant) { return out }
+    for id in h.user_connections_all(user) {
+        let idx = h.conn_index(id)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()]
+        if !c.forgotten && c.tenant == tenant { out.push(id) }
+    }
+    out
 }
 
 pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) -> Result<bool, str> {
@@ -2916,17 +3230,18 @@ fn rt_status_rank(status: PresenceStatus) -> u64 {
 // Full per-user presence across every device and room. This is a
 // trusted server view: never send it to a room member as-is, use
 // presence(room), which is scoped to that room.
-fn rt_presence_for(h: Hub, user: str) -> Option<Presence> {
+fn rt_presence_for(h: Hub, user: str, tenant: str, tenant_bound: bool) -> Option<Presence> {
     let ids = Vec.new<u64>()
     let rooms = Vec.new<str>()
     let last_seen: u64 = 0
     let best = PresenceStatus.Offline
     let rank: u64 = 0
-    for id in h.user_connections(user) {
+    for id in h.user_connections_all(user) {
         let idx = h.conn_index(id)
         if idx < 0 { continue }
         let c = h.conns[idx.to_u64()]
         if c.closed { continue }
+        if tenant_bound && c.tenant != tenant { continue }
         ids.push(c.id)
         for r in c.rooms {
             if !rt_contains_str(rooms, r) { rooms.push(r.clone()) }
@@ -2946,6 +3261,7 @@ fn rt_presence_for(h: Hub, user: str) -> Option<Presence> {
         for at in slots {
             let snap = h.resume_sessions[at]
             if snap.gone { continue }
+            if tenant_bound && snap.tenant != tenant { continue }
             // Past the grace window the snapshot is dead even if no
             // prune/sweep has run yet (hub clock high-water mark).
             if rt_elapsed(h.last_now_ms, snap.disconnected_at_ms)
@@ -2973,18 +3289,51 @@ fn rt_presence_for(h: Hub, user: str) -> Option<Presence> {
     })
 }
 
+// Trusted full server view, and user-only/cross-tenant by design:
+// devices and rooms of a same-named user in another tenant merge
+// into one presence, and their resume state reads as this user's
+// Away. Under require_tenant_scoped_principals it fails closed
+// (None) — use presence_of_tenant.
 pub fn Hub.presence_of(h: Hub, user: str) -> Option<Presence> {
-    rt_presence_for(h, user)
+    if h.cfg.require_tenant_scoped_principals { return .None }
+    rt_presence_for(h, user, "", false)
+}
+
+// Presence of one (tenant, user) only: only that tenant's devices,
+// rooms and resume state contribute. Empty tenant = untenanted
+// principals only (None under strict tenant mode); malformed
+// tenant is None.
+pub fn Hub.presence_of_tenant(h: Hub, tenant: str, user: str) -> Option<Presence> {
+    if !rt_tenant_arg_ok(h, tenant) { return .None }
+    rt_presence_for(h, user, tenant, true)
 }
 
 // Online means at least one open connection whose status is not
 // Offline. A connection that set itself Offline is not online, and
 // a resume-pending user is Away, not online.
+// User-only and cross-tenant by design (a same-named user online
+// in another tenant reads as online here). Under
+// require_tenant_scoped_principals it fails closed (false) — use
+// is_online_tenant.
 pub fn Hub.is_online(h: Hub, user: str) -> bool {
-    for id in h.user_connections(user) {
+    if h.cfg.require_tenant_scoped_principals { return false }
+    h.is_online_scoped("", user, false)
+}
+
+// Online for one (tenant, user) only. Empty tenant = untenanted
+// principals only (false under strict tenant mode); malformed
+// tenant is false.
+pub fn Hub.is_online_tenant(h: Hub, tenant: str, user: str) -> bool {
+    if !rt_tenant_arg_ok(h, tenant) { return false }
+    h.is_online_scoped(tenant, user, true)
+}
+
+priv fn Hub.is_online_scoped(h: Hub, tenant: str, user: str, tenant_bound: bool) -> bool {
+    for id in h.user_connections_all(user) {
         let idx = h.conn_index(id)
         if idx < 0 { continue }
         let c = h.conns[idx.to_u64()]
+        if tenant_bound && c.tenant != tenant { continue }
         if !c.closed && !(c.status is .Offline) {
             return true
         }
@@ -2995,7 +3344,10 @@ pub fn Hub.is_online(h: Hub, user: str) -> bool {
 // Presence of every user in the room, scoped to the room: only
 // connections actually in this room contribute, `rooms` is exactly
 // [room], `connections` is always empty (connection ids and device
-// counts never leak to members), and nothing about the user's other
+// counts never leak to members), `last_seen_ms` is coarsened down
+// to a whole minute (exact activity timing is a fingerprint other
+// members do not need; presence_of keeps the exact trusted value),
+// and nothing about the user's other
 // rooms, devices outside the room, or activity elsewhere leaks into
 // the snapshot. Safe to fan out to room members. Trusted server
 // views that do expose ids — presence_of, room_members, subscribers,
@@ -3046,7 +3398,11 @@ pub fn Hub.presence(h: Hub, room: str) -> Vec<Presence> {
     // them; presence() leaked their membership/activity).
     let visible = Vec.new<Presence>()
     for p in out {
-        if !(p.status is .Offline) { visible.push(p.clone()) }
+        if !(p.status is .Offline) {
+            let q = p.clone()
+            q.last_seen_ms = q.last_seen_ms - q.last_seen_ms % 60000
+            visible.push(q)
+        }
     }
     visible
 }
@@ -3623,13 +3979,17 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
 }
 
 priv fn Hub.deliver(mut h: Hub, targets: Vec<u64>, e: Envelope, now_ms: u64) -> Delivery {
-    h.deliver_extra(targets, Vec.new<str>(), e, now_ms)
+    h.deliver_extra(targets, Vec.new<ReplayRecipient>(), e, now_ms)
 }
 
 // `extra_recipients` are users with no live target connection who
 // must still find this envelope in the replay log on resume (a DM to
 // an offline user, a broadcast while they were away).
-priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<str>, e: Envelope, now_ms: u64) -> Delivery {
+priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<ReplayRecipient>, e: Envelope, now_ms: u64) -> Delivery {
+    h.deliver_extra_tenant(targets, extra_recipients, e, now_ms, "", false)
+}
+
+priv fn Hub.deliver_extra_tenant(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<ReplayRecipient>, e: Envelope, now_ms: u64, tenant: str, tenant_bound: bool) -> Delivery {
     // queued_bytes_total is maintained incrementally at every
     // outbox/inflight mutation; recomputing it here scanned every
     // connection on every publish.
@@ -3638,21 +3998,24 @@ priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<s
     // eviction advances the floor so resume can signal resync.
     if !targets.is_empty() || !extra_recipients.is_empty()
         || h.resume_live > 0 {
-        let recipients = Vec.new<str>()
+        let recipients = Vec.new<ReplayRecipient>()
         let seen_user = Map.new<str, bool>()
         for id in targets {
             let idx = h.conn_index(id)
             if idx < 0 { continue }
-            let user = h.conns[idx.to_u64()].user.clone()
-            if !seen_user.contains(user.clone()) {
-                seen_user.insert(user.clone(), true)
-                recipients.push(user)
+            let c = h.conns[idx.to_u64()]
+            let r = rt_recipient(c.tenant, c.user)
+            let key = rt_recipient_key(r)
+            if !seen_user.contains(key.clone()) {
+                seen_user.insert(key, true)
+                recipients.push(r)
             }
         }
-        for user in extra_recipients {
-            if !seen_user.contains(user.clone()) {
-                seen_user.insert(user.clone(), true)
-                recipients.push(user.clone())
+        for r in extra_recipients {
+            let key = rt_recipient_key(r)
+            if !seen_user.contains(key.clone()) {
+                seen_user.insert(key, true)
+                recipients.push(r.clone())
             }
         }
         // Resume-pending users also missed room/topic traffic they
@@ -3664,20 +4027,23 @@ priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<s
             let users = h.resume_by_room.lookup(prepared.room.clone())
                 ?? Vec.new<str>()
             for user in users {
-                if seen_user.contains(user.clone()) { continue }
                 let slots = h.resume_by_user.lookup(user.clone())
                     ?? Vec.new<u64>()
                 for at in slots {
                     let snap = h.resume_sessions[at]
                     if snap.gone { continue }
+                    if tenant_bound && snap.tenant != tenant { continue }
                     if rt_elapsed(now_ms, snap.disconnected_at_ms)
                         > h.cfg.resume_grace_ms {
                         continue
                     }
                     if rt_contains_str(snap.rooms, prepared.room) {
-                        seen_user.insert(user.clone(), true)
-                        recipients.push(user.clone())
-                        break
+                        let r = rt_recipient(snap.tenant, snap.user)
+                        let key = rt_recipient_key(r)
+                        if !seen_user.contains(key.clone()) {
+                            seen_user.insert(key, true)
+                            recipients.push(r)
+                        }
                     }
                 }
             }
@@ -3691,16 +4057,19 @@ priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<s
                 if at >= h.resume_sessions.len() { continue }
                 let snap = h.resume_sessions[at]
                 if snap.gone { continue }
+                if tenant_bound && snap.tenant != tenant { continue }
                 if rt_elapsed(now_ms, snap.disconnected_at_ms)
                     > h.cfg.resume_grace_ms {
                     continue
                 }
-                if seen_user.contains(snap.user.clone()) { continue }
                 if !rt_contains_str(snap.subscriptions, entry.pattern) {
                     continue
                 }
-                seen_user.insert(snap.user.clone(), true)
-                recipients.push(snap.user.clone())
+                let r = rt_recipient(snap.tenant, snap.user)
+                let key = rt_recipient_key(r)
+                if seen_user.contains(key.clone()) { continue }
+                seen_user.insert(key, true)
+                recipients.push(r)
             }
         }
         if !recipients.is_empty() {
@@ -3709,6 +4078,8 @@ priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<s
             envelope: prepared.clone(),
             recipients: recipients,
             bytes: entry_bytes,
+            tenant: tenant.clone(),
+            tenant_bound: tenant_bound,
         })
         h.replay_bytes = h.replay_bytes + entry_bytes
         loop {
@@ -3769,7 +4140,9 @@ pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Deli
 }
 
 // Client direct message: requires a send scope covering the target's
-// user, and the sender identity/timestamp are hub-stamped.
+// user in the sender's tenant (bare send:<user> or tenant-bound
+// send:<tenant>:<user>; only an explicit send:* crosses tenants),
+// and the sender identity/timestamp are hub-stamped.
 pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     let now_ms = h.guard_now(now_ms)
     let live = h.live_conn(sender_id, now_ms)
@@ -3779,7 +4152,11 @@ pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope,
         return .Err("unknown or closed connection: ${target_id}")
     }
     let target_user = h.conns[tidx.to_u64()].user.clone()
-    if !rt_scopes_allow(h.conns[idx].scopes, "send", target_user) {
+    let sender_tenant = h.conns[idx].tenant.clone()
+    let target_tenant = h.conns[tidx.to_u64()].tenant.clone()
+    if !rt_send_scope_allows(
+        h.conns[idx].scopes, sender_tenant, target_tenant, target_user,
+    ) {
         return .Err("not authorized to send to user: ${target_user}")
     }
     let out = h.stamp_from(idx, e, now_ms)
@@ -3799,16 +4176,74 @@ pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope,
 }
 
 // Every open connection belonging to the user (multi-device fan-out).
-// Trusted server operation.
+// Trusted server operation, and cross-tenant by design: user names
+// are not tenant-qualified, so a same-named user in another tenant
+// receives this live, and its replay entry (recipients = [user],
+// unbound) can be collected by that user's resume. With
+// require_tenant_scoped_principals the hub refuses it outright —
+// unlike broadcast there is no audience to inspect that makes the
+// unbound replay entry safe later — use send_to_user_tenant.
 pub fn Hub.send_to_user(mut h: Hub, user: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     let now_ms = h.guard_now(now_ms)
+    if h.cfg.require_tenant_scoped_principals {
+        return .Err(
+            "send_to_user crosses tenants; use send_to_user_tenant",
+        )
+    }
     let v = h.validate_envelope(e)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     // Offline but resume-pending users still get this on resume.
-    .Ok(h.deliver_extra(h.user_connections(user), [user.clone()], e, now_ms))
+    .Ok(h.deliver_extra(h.user_connections_all(user), [ReplayRecipient { tenant: "", user: user.clone(), any_tenant: true }], e, now_ms))
 }
 
-// Every open connection on the hub. Trusted server operation.
+// Trusted server operation: every open connection of one user in
+// one tenant only (multi-device fan-out), plus that (tenant, user)'s
+// resume replay. Replay is tenant-bound, so a same-named user under
+// another tenant can neither receive it live nor collect it on
+// resume. An empty tenant addresses untenanted principals only (and
+// is refused under require_tenant_scoped_principals, where every
+// principal is tenanted). The envelope's room/topic are cleared: a
+// user DM is neither room nor topic traffic, and a client-set
+// room/topic must not enrol that room's/topic's resume-pending
+// members as replay recipients for a private message.
+pub fn Hub.send_to_user_tenant(mut h: Hub, tenant: str, user: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
+    if !tenant.is_empty() && !valid_name(tenant) {
+        return .Err("invalid tenant: ${tenant}")
+    }
+    if tenant.is_empty() && h.cfg.require_tenant_scoped_principals {
+        return .Err("tenant is required in tenant-scoped mode")
+    }
+    if !rt_valid_user(user) {
+        return .Err("invalid user id")
+    }
+    let out = e.clone()
+    out.room = ""
+    out.topic = ""
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let targets = Vec.new<u64>()
+    for id in h.user_connections_all(user) {
+        let idx = h.conn_index(id)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()]
+        if !c.forgotten && !c.closed && c.tenant == tenant {
+            targets.push(id)
+        }
+    }
+    // Offline but resume-pending (tenant, user) still gets this on
+    // resume; deliver_extra_tenant tenant-binds the replay entry.
+    .Ok(h.deliver_extra_tenant(
+        targets, [rt_recipient(tenant, user)], out, now_ms, tenant, true,
+    ))
+}
+
+// Every open connection on the hub. Trusted server operation, and
+// cross-tenant by design: it reaches every tenant (live and
+// resume-pending). With require_tenant_scoped_principals the hub
+// refuses it when the audience spans more than one tenant, so
+// strict tenant mode cannot be silently undone by the trusted path;
+// use broadcast_tenant for tenant traffic.
 pub fn Hub.broadcast(mut h: Hub, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     h.broadcast_except(0, e, now_ms)
 }
@@ -3848,7 +4283,7 @@ pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u6
         match fresh { .Ok(_) => {}, .Err(m) => return .Err(m) }
         h.refresh(exclude_id, now_ms)
     }
-    let extra = Vec.new<str>()
+    let extra = Vec.new<ReplayRecipient>()
     let extra_seen = Map.new<str, bool>()
     for snap in h.resume_sessions {
         if snap.gone { continue }
@@ -3856,16 +4291,98 @@ pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u6
             > h.cfg.resume_grace_ms {
             continue
         }
-        if exclude_id > 0
-            && snap.user == h.conns[h.conn_index(exclude_id).to_u64()].user {
-            continue
+        if exclude_id > 0 {
+            let sender = h.conns[h.conn_index(exclude_id).to_u64()]
+            if snap.user == sender.user && snap.tenant == sender.tenant {
+                continue
+            }
         }
-        if !extra_seen.contains(snap.user.clone()) {
-            extra_seen.insert(snap.user.clone(), true)
-            extra.push(snap.user.clone())
+        let r = rt_recipient(snap.tenant, snap.user)
+        let key = rt_recipient_key(r)
+        if !extra_seen.contains(key.clone()) {
+            extra_seen.insert(key, true)
+            extra.push(r)
+        }
+    }
+    if exclude_id == 0 && h.cfg.require_tenant_scoped_principals {
+        // Strict tenant mode: the trusted broadcast must not become
+        // the cross-tenant hole the scope checks closed. Audience
+        // includes resume-pending snapshots (replay recipients).
+        let tenants = Vec.new<str>()
+        for id in targets {
+            let t = h.conns[h.conn_index(id).to_u64()].tenant.clone()
+            if !rt_contains_str(tenants, t) { tenants.push(t) }
+        }
+        for snap in h.resume_sessions {
+            if snap.gone { continue }
+            if rt_elapsed(now_ms, snap.disconnected_at_ms)
+                > h.cfg.resume_grace_ms {
+                continue
+            }
+            if !rt_contains_str(tenants, snap.tenant) {
+                tenants.push(snap.tenant.clone())
+            }
+        }
+        if tenants.len() > 1 {
+            return .Err(
+                "trusted broadcast crosses tenants; use broadcast_tenant",
+            )
         }
     }
     .Ok(h.deliver_extra(targets, extra, out, now_ms))
+}
+
+// Trusted server operation: broadcast to one tenant only (live
+// connections plus that tenant's resume-pending users; replay is
+// tenant-bound so a same-named user under another tenant cannot
+// collect it on resume). The envelope's room/topic are cleared: a
+// tenant broadcast is neither room nor topic traffic.
+pub fn Hub.broadcast_tenant(mut h: Hub, tenant: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    h.broadcast_tenant_except(tenant, 0, e, now_ms)
+}
+
+pub fn Hub.broadcast_tenant_except(mut h: Hub, tenant: str, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
+    let out = e.clone()
+    out.room = ""
+    out.topic = ""
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let exclude_user = ""
+    if exclude_id > 0 {
+        let idx = h.conn_index(exclude_id)
+        if idx < 0 || h.conns[idx.to_u64()].closed {
+            return .Err("unknown or closed connection: ${exclude_id}")
+        }
+        if h.conns[idx.to_u64()].tenant != tenant {
+            return .Err("excluded connection is not in tenant: ${tenant}")
+        }
+        exclude_user = h.conns[idx.to_u64()].user.clone()
+    }
+    let targets = Vec.new<u64>()
+    for c in h.conns {
+        if !c.forgotten && !c.closed && c.id != exclude_id
+            && c.tenant == tenant {
+            targets.push(c.id)
+        }
+    }
+    let extra = Vec.new<ReplayRecipient>()
+    let extra_seen = Map.new<str, bool>()
+    for snap in h.resume_sessions {
+        if snap.gone || snap.tenant != tenant { continue }
+        if rt_elapsed(now_ms, snap.disconnected_at_ms)
+            > h.cfg.resume_grace_ms {
+            continue
+        }
+        if exclude_id > 0 && snap.user == exclude_user { continue }
+        let r = rt_recipient(snap.tenant, snap.user)
+        let key = rt_recipient_key(r)
+        if !extra_seen.contains(key.clone()) {
+            extra_seen.insert(key, true)
+            extra.push(r)
+        }
+    }
+    .Ok(h.deliver_extra_tenant(targets, extra, out, now_ms, tenant, true))
 }
 
 // Trusted server operation: room fan-out including every member.
@@ -3988,11 +4505,12 @@ pub fn Hub.drain(mut h: Hub, id: u64, max: u64, now_ms: u64) -> Vec<Envelope> {
     let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return Vec.new<Envelope>() }
-    if !h.ack_rate_available(idx.to_u64(), now_ms) {
-        return Vec.new<Envelope>()
-    }
     if h.conns[idx.to_u64()].outbox.is_empty() {
-        h.ack_rate_charge(idx.to_u64(), now_ms)
+        // Empty poll: charged (and counted when the bucket is dry);
+        // a drain that retires envelopes is never gated on it.
+        if h.ack_rate_available(idx.to_u64(), now_ms) {
+            h.ack_rate_charge(idx.to_u64(), now_ms)
+        }
         return Vec.new<Envelope>()
     }
     let c = h.conns[idx.to_u64()].clone()
@@ -4059,15 +4577,15 @@ pub fn Hub.take_for_delivery(mut h: Hub, id: u64, max: u64, now_ms: u64) -> Vec<
     let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return Vec.new<Envelope>() }
-    if !h.ack_rate_available(idx.to_u64(), now_ms) {
-        return Vec.new<Envelope>()
-    }
     let c = h.conns[idx.to_u64()].clone()
     if c.closed || c.outbox.is_empty()
         || c.inflight.len() >= h.cfg.inflight_max_messages {
         // No-op poll (closed, nothing queued, or window full):
-        // charged like an empty drain.
-        h.ack_rate_charge(idx.to_u64(), now_ms)
+        // charged like an empty drain. A take that moves envelopes
+        // forward is never gated on the bucket.
+        if h.ack_rate_available(idx.to_u64(), now_ms) {
+            h.ack_rate_charge(idx.to_u64(), now_ms)
+        }
         return Vec.new<Envelope>()
     }
     let room = h.cfg.inflight_max_messages - c.inflight.len()
@@ -4096,7 +4614,19 @@ pub fn Hub.ack(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> bool {
     let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return false }
-    if !h.ack_rate_available(idx.to_u64(), now_ms) { return false }
+    // Membership pre-check over ids only: a legitimate ack proceeds
+    // even when forged acks drained the abuse bucket; a forged or
+    // duplicate ack is charged (counted when the bucket is dry).
+    let member = false
+    for e in h.conns[idx.to_u64()].inflight {
+        if e.id == envelope_id { member = true }
+    }
+    if !member {
+        if h.ack_rate_available(idx.to_u64(), now_ms) {
+            h.ack_rate_charge(idx.to_u64(), now_ms)
+        }
+        return false
+    }
     let c = h.conns[idx.to_u64()].clone()
     let kept = Vec.new<Envelope>()
     let found = false
@@ -4108,10 +4638,7 @@ pub fn Hub.ack(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> bool {
             kept.push(e.clone())
         }
     }
-    if !found {
-        h.ack_rate_charge(idx.to_u64(), now_ms)
-        return false
-    }
+    if !found { return false }
     let before = h.conns[idx.to_u64()].inflight_bytes
     h.queued_bytes_total = h.queued_bytes_total
         - (before - c.inflight_bytes)
@@ -4124,14 +4651,32 @@ pub fn Hub.ack(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> bool {
 // Cumulative ack: drop every inflight envelope with id <= the given
 // one. Returns how many were acked. Acking nothing (stale or forged
 // cursor) is charged like a forged ack; prefer this batched form
-// over per-envelope acks from clients. Never feed it an unvalidated
-// client cursor above last_envelope_id(): that would clear the
-// whole window (see sse_last_event_id_bounded).
+// over per-envelope acks from clients. A cursor above
+// last_envelope_id() is refused in-hub (charged, nothing cleared):
+// it cannot be legitimate for this hub, and trusting it would clear
+// the whole window on a spoofed or previous-incarnation cursor —
+// callers no longer have to remember sse_last_event_id_bounded for
+// safety, though bounding at the edge still gives a cleaner error.
 pub fn Hub.ack_through(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> u64 {
     let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return 0 }
-    if !h.ack_rate_available(idx.to_u64(), now_ms) { return 0 }
+    if envelope_id > h.last_envelope_id() {
+        if h.ack_rate_available(idx.to_u64(), now_ms) {
+            h.ack_rate_charge(idx.to_u64(), now_ms)
+        }
+        return 0
+    }
+    let any = false
+    for e in h.conns[idx.to_u64()].inflight {
+        if e.id <= envelope_id { any = true }
+    }
+    if !any {
+        if h.ack_rate_available(idx.to_u64(), now_ms) {
+            h.ack_rate_charge(idx.to_u64(), now_ms)
+        }
+        return 0
+    }
     let c = h.conns[idx.to_u64()].clone()
     let kept = Vec.new<Envelope>()
     let acked: u64 = 0
@@ -4148,7 +4693,6 @@ pub fn Hub.ack_through(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> u6
         - (before - c.inflight_bytes)
     c.inflight = kept
     h.conns[idx.to_u64()] = c
-    if acked == 0 { h.ack_rate_charge(idx.to_u64(), now_ms) }
     h.acked_total = h.acked_total + acked
     acked
 }
@@ -4246,7 +4790,7 @@ pub fn Hub.mark_ping_sent(mut h: Hub, id: u64, now_ms: u64) -> bool {
 pub fn Hub.heartbeat_deadline(h: Hub, id: u64) -> Option<u64> {
     let idx = h.conn_index(id)
     if idx < 0 { return .None }
-    .Some(h.conns[idx.to_u64()].last_seen_ms + h.cfg.heartbeat_timeout_ms)
+    .Some(rt_saturating_add(h.conns[idx.to_u64()].last_seen_ms, h.cfg.heartbeat_timeout_ms))
 }
 
 // Expire connections silent for longer than the heartbeat timeout,

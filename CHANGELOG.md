@@ -7,6 +7,99 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
+- Differential review r8 (residual): `send:` scope grammar is
+  exactly `send:*` / `send:<user>` / `send:<tenant>:<user>`.
+  Decision on `send:*`: it stays the one explicit cross-tenant DM
+  grant in non-strict mode, and `require_tenant_scoped_principals`
+  refuses it at connect as unbound. Wildcard lookalikes
+  (`send:acme:*`, `send:**`, `send:*:budi`, extra colons) are now
+  malformed and refused at connect instead of passing the
+  tenant-bound check as dead grants, and a tenant-bound grant can
+  no longer alias a principal whose user id literally is
+  `<tenant>:<user>` in the same or another tenant
+  (`principal_can_send` mirrors the hub check). `SseParser` gains
+  an idle deadline (90 s default via `new`/`new_limited`,
+  `new_full(max, partial, idle)` to configure, 0 = explicitly
+  none, clamped to 1 h): silence with an empty buffer is reaped
+  by `push_at`/`expire_idle`, heartbeat comments count as
+  activity, empty chunks and expiry checks do not, a late chunk
+  does not resurrect the stream, and clockless chunks fail closed
+  once activity is clock-stamped. 4 negative tests.
+
+- Audit fixes: replay-log recipients are tenant-qualified, so a DM
+  (or room/topic/broadcast envelope) targeted at one tenant's user
+  can no longer be collected on `Hub.resume` by a same-named user in
+  another tenant, including under `require_tenant_scoped_principals`
+  (only the explicitly cross-tenant `send_to_user`, refused in
+  strict mode, records an any-tenant recipient). WebSocket and SSE
+  request-head parsers refuse a bare CR (header smuggling via
+  parser differential) and an unterminated head (no blank line);
+  `sse_last_event_id` refuses bare CR too. `sse_encode` copies whole
+  runs between line delimiters instead of slicing single bytes, so
+  multi-byte UTF-8 payloads encode intact instead of panicking.
+  Token-bucket refill (client, ack, connect) saturates at capacity
+  without computing an overflowing `elapsed * rate`, and
+  revocation-TTL / heartbeat / SSE partial deadlines saturate at
+  u64::MAX instead of wrapping. `ci-smoke.sh` now runs in CI so
+  example/quick-start output drift fails the build.
+
+- Differential review r7 (residual): the remaining user-only
+  views/actions — `disconnect_user`, `presence_of`,
+  `user_connections`, `resume_pending`, `is_online` — are labelled
+  cross-tenant by design (a same-named user in another tenant is
+  cut / merged / leaked) and fail closed under
+  `require_tenant_scoped_principals` (0 / `None` / empty / false),
+  with new `*_tenant` forms addressing exactly one (tenant, user)
+  (empty tenant = untenanted principals only, malformed tenant
+  addresses nobody); `disconnect_user_tenant` forgets only that
+  tenant's resume state. `send_to_from` now binds the target
+  connection's tenant: a tenant-bound `send:<tenant>:<user>` grant
+  reaches that tenant's user (it previously matched nothing, and a
+  bare `send:<user>` reached a same-named user in any tenant);
+  only an explicit `send:*` crosses tenants, and
+  `principal_can_send` accepts the tenant-bound spelling. The
+  per-user connection cap is per (tenant, user), so a same-named
+  user in another tenant cannot consume a principal's device
+  allowance. `SseParser` clamps `max_event_bytes` to
+  `SSE_MAX_EVENT_BYTES` (64 MiB; 0 = 1 MiB default) instead of
+  honoring an unbounded caller-supplied cap, with
+  `event_cap_bytes()` reporting the effective cap. 5 negative
+  tests (135 total).
+
+- Differential review r6 (residual): new tenant-bound
+  `send_to_user_tenant(tenant, user, ...)` (live plus tenant-bound
+  resume replay, room/topic cleared, malformed tenant/user and
+  empty-tenant-in-strict-mode refused); plain `send_to_user` is
+  labelled user-only/cross-tenant and refused outright under
+  `require_tenant_scoped_principals`, since its unbound replay entry
+  could be collected later by a same-named resume in another
+  tenant. `SseParser` gains a partial-block deadline (30 s default
+  via `new`, `new_limited(max, timeout_ms)` to configure, 0 =
+  explicitly none, clamped to 1 h): `push_at(chunk, now_ms)`
+  enforces it (drip bytes do not extend it, a late terminator does
+  not resurrect an expired partial, regressed clocks are clamped),
+  clockless `push`/`push_at(..., 0)` fails closed on partials while
+  a deadline is configured, and `partial_deadline_ms()` /
+  `expire_partial(now_ms)` let the transport reap a silent peer.
+  4 negative tests (130 total).
+
+- Differential review r5 (residual): successful ack/`ack_through`/
+  drain/take work is no longer gated on the ack-abuse bucket (forged
+  acks draining it cannot block the legitimate ack until refill;
+  `nack`/`requeue_inflight` stay gated), clockless WS
+  `push`/`push_at(..., 0)` fails closed on fragmented messages while
+  a fragment deadline is configured instead of bypassing it,
+  connect-churn bucket eviction only evicts fully-refilled buckets
+  (a new distinct principal is refused fail-closed when none is
+  full, so churn cannot reset an allowance), trusted broadcast is
+  labelled cross-tenant and refused across tenants under
+  `require_tenant_scoped_principals` with a new tenant-bound
+  `broadcast_tenant`/`broadcast_tenant_except`, room `presence()`
+  coarsens `last_seen_ms` to a whole minute, `ack_through` refuses
+  a cursor above `hub.last_envelope_id()` in-hub, and SSE gains
+  `sse_check_request_head_bounded`/`_strict_bounded`. 8 negative
+  tests (126 total).
+
 - Differential review r4: SSE gains request-head validation at
   WebSocket-handshake parity (`sse_check_request_head` /
   `sse_check_request_head_strict` — required valid/allowlisted

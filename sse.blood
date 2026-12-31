@@ -38,7 +38,32 @@ pub struct SseEvent {
 }
 
 pub const SSE_DEFAULT_MAX_EVENT_BYTES: u64 = 1048576
+// Hard ceiling for a caller-configured event cap; larger values
+// are clamped, never honored, so a fat-fingered or config-derived
+// cap cannot silently become an unbounded-buffer memory-exhaustion
+// switch (mirrors the hub config's 64 MiB max_event_bytes ceiling).
+pub const SSE_MAX_EVENT_BYTES: u64 = 67108864
 pub const SSE_MAX_RETRY_MS: u64 = 3600000
+// Default deadline for completing a partial SSE block when the
+// caller feeds push_at a clock (SseParser.new). A peer that drips
+// an unterminated block forever (slow-loris) is cut at the deadline
+// instead of holding the parser buffer and connection open; the
+// byte cap alone only bounds memory, not time.
+pub const SSE_DEFAULT_PARTIAL_TIMEOUT_MS: u64 = 30000
+// Hard ceiling for a caller-configured partial deadline; larger
+// values are clamped, never honored (0 = explicitly no deadline).
+pub const SSE_MAX_PARTIAL_TIMEOUT_MS: u64 = 3600000
+// Default idle deadline for a stream that goes silent with an
+// empty buffer (SseParser.new / new_limited): three missed 30 s
+// heartbeats. The partial deadline alone never reaps a peer that
+// sent one complete block and then nothing, holding the connection
+// (and its hub outbox) open forever; heartbeat comments count as
+// activity, silence does not.
+pub const SSE_DEFAULT_IDLE_TIMEOUT_MS: u64 = 90000
+// Hard ceiling for a caller-configured idle deadline; larger values
+// are clamped, never honored (0 = explicitly no idle deadline,
+// via SseParser.new_full).
+pub const SSE_MAX_IDLE_TIMEOUT_MS: u64 = 3600000
 
 fn sse_valid_id(id: str) -> bool {
     if id.is_empty() || id.len() > 128 { return false }
@@ -73,31 +98,28 @@ pub fn sse_encode(event: str, id: str, data: str) -> Result<str, str> {
     if !event.is_empty() {
         out.push("event: ${event}\n")
     }
-    // Split data into lines on \n, \r\n and lone \r.
-    let line = ""
+    // Split data into lines on \n, \r\n and lone \r. Copy whole
+    // runs between delimiters: slicing one byte at a time
+    // (data[i..i+1]) cuts multi-byte UTF-8 sequences in half and
+    // panics/corrupts on any non-ASCII payload. Delimiters are
+    // ASCII, so run boundaries are always char boundaries.
+    let start: u64 = 0
     let i: u64 = 0
     loop {
         if i >= data.len() { break }
         let b = data.byte(i)
-        if b == 10 {
-            out.push("data: ${line}\n")
-            line = ""
+        if b == 10 || b == 13 {
+            out.push("data: ${data[start..i]}\n")
             i = i + 1
-        } else if b == 13 {
-            out.push("data: ${line}\n")
-            line = ""
-            i = i + 1
-            if i < data.len() && data.byte(i) == 10 {
+            if b == 13 && i < data.len() && data.byte(i) == 10 {
                 i = i + 1
             }
+            start = i
         } else {
-            // Append one byte; slicing keeps UTF-8 sequences intact
-            // because only ASCII delimiters split the input.
-            line.push(data[i..i + 1])
             i = i + 1
         }
     }
-    out.push("data: ${line}\n")
+    out.push("data: ${data[start..data.len()]}\n")
     out.push("\n")
     .Ok(out)
 }
@@ -162,31 +184,226 @@ pub fn sse_retry(retry_ms: u64) -> Result<str, str> {
 
 // Streaming SSE parser: feed arbitrary chunks (a block may split
 // anywhere, including inside a line), get completed events back.
-// The buffered partial block is capped; a peer that never terminates
-// a block errors instead of growing memory. After an error the
-// parser is poisoned until reset.
+// The buffered partial block is capped in bytes and in time: a peer
+// that never terminates a block errors instead of growing memory,
+// and a partial block older than the partial deadline (30 s by
+// default, enforced by push_at / expire_partial) poisons the parser
+// instead of being held indefinitely by a slow drip — drip bytes do
+// not reset the clock, which starts when the buffer goes from empty
+// to a non-empty remainder and clears only when it fully drains.
+// Clockless push() cannot enforce the deadline, so it fails closed
+// on any chunk that starts or continues a partial block while a
+// deadline is configured (complete blocks still pass); mixing
+// push_at for the first chunk with push() for the rest was a
+// deadline bypass. With an explicit zero deadline
+// (new_limited(..., 0)) clockless partials stay allowed. Feed
+// push_at(chunk, now_ms) in any real transport, schedule a timer at
+// partial_deadline_ms(), and call expire_partial(now_ms) on it so a
+// peer that sends nothing more is reaped without waiting for a next
+// chunk. A separate idle deadline (90 s default) bounds silence
+// with an empty buffer: any non-empty chunk (event or heartbeat
+// comment) is activity and resets it, an empty chunk is a timer
+// tick and does not, and a chunk arriving after the deadline does
+// not resurrect the stream. Schedule a timer at idle_deadline_ms()
+// and call expire_idle(now_ms) to reap a silent peer without
+// waiting for a next chunk. Clockless push() cannot enforce
+// either deadline: it stays allowed only while no clock has ever
+// been presented (legacy clockless use); once push_at has stamped
+// activity, a clockless chunk fails closed instead of bypassing
+// the idle bound. After an error the parser is poisoned until
+// reset.
 pub struct SseParser {
     max_event_bytes: u64
+    partial_timeout_ms: u64
+    idle_timeout_ms: u64
     buffer: str
+    partial_started_at_ms: u64
+    partial_started: bool
+    // Last non-empty chunk presented with a clock; the idle
+    // deadline runs from here. expire_idle / empty chunks never
+    // move it, so checking for expiry cannot keep a peer alive.
+    last_activity_ms: u64
+    activity_started: bool
+    // High-water mark of presented clocks: a regressed clock is
+    // clamped, never obeyed, so it cannot extend a partial deadline.
+    last_now_ms: u64
     poisoned: bool
 }
 
 pub fn SseParser.new(max_event_bytes: u64) -> SseParser {
+    SseParser.new_limited(
+        max_event_bytes, SSE_DEFAULT_PARTIAL_TIMEOUT_MS,
+    )
+}
+
+// Partial-block limits: byte cap (0 = 1 MiB default, values above
+// the 64 MiB SSE_MAX_EVENT_BYTES ceiling are clamped) and
+// partial-block deadline in ms (0 = explicitly no partial
+// deadline, values above the 1 h ceiling are clamped). The idle
+// deadline keeps its 90 s default; use new_full to change or
+// explicitly disable it.
+pub fn SseParser.new_limited(max_event_bytes: u64, partial_timeout_ms: u64) -> SseParser {
+    SseParser.new_full(
+        max_event_bytes, partial_timeout_ms,
+        SSE_DEFAULT_IDLE_TIMEOUT_MS,
+    )
+}
+
+// All limits: byte cap and partial deadline as in new_limited,
+// plus the idle deadline in ms (0 = explicitly no idle deadline,
+// values above the 1 h ceiling are clamped).
+pub fn SseParser.new_full(max_event_bytes: u64, partial_timeout_ms: u64, idle_timeout_ms: u64) -> SseParser {
     let cap = if max_event_bytes == 0 {
         SSE_DEFAULT_MAX_EVENT_BYTES
+    } else if max_event_bytes > SSE_MAX_EVENT_BYTES {
+        SSE_MAX_EVENT_BYTES
     } else {
         max_event_bytes
     }
-    SseParser { max_event_bytes: cap, buffer: "", poisoned: false }
+    let timeout = if partial_timeout_ms > SSE_MAX_PARTIAL_TIMEOUT_MS {
+        SSE_MAX_PARTIAL_TIMEOUT_MS
+    } else {
+        partial_timeout_ms
+    }
+    let idle = if idle_timeout_ms > SSE_MAX_IDLE_TIMEOUT_MS {
+        SSE_MAX_IDLE_TIMEOUT_MS
+    } else {
+        idle_timeout_ms
+    }
+    SseParser {
+        max_event_bytes: cap,
+        partial_timeout_ms: timeout,
+        idle_timeout_ms: idle,
+        buffer: "",
+        partial_started_at_ms: 0,
+        partial_started: false,
+        last_activity_ms: 0,
+        activity_started: false,
+        last_now_ms: 0,
+        poisoned: false,
+    }
 }
 
 pub fn SseParser.reset(mut p: SseParser) {
     p.buffer = ""
+    p.partial_started_at_ms = 0
+    p.partial_started = false
+    p.last_activity_ms = 0
+    p.activity_started = false
+    p.last_now_ms = 0
     p.poisoned = false
 }
 
 pub fn SseParser.is_poisoned(p: SseParser) -> bool {
     p.poisoned
+}
+
+pub fn SseParser.buffered_bytes(p: SseParser) -> u64 {
+    p.buffer.len()
+}
+
+// Effective partial-block byte cap after defaulting/clamping, so
+// callers (and tests) can verify the bound actually in force.
+pub fn SseParser.event_cap_bytes(p: SseParser) -> u64 {
+    p.max_event_bytes
+}
+
+// Instant at which the current partial block expires, for scheduling
+// the transport timer that calls expire_partial. 0 when no partial
+// block is buffered or no deadline is configured.
+pub fn SseParser.partial_deadline_ms(p: SseParser) -> u64 {
+    if !p.partial_started || p.partial_timeout_ms == 0 {
+        return 0
+    }
+    // Saturate instead of wrapping past u64.
+    if p.partial_started_at_ms
+        > 18446744073709551615 - p.partial_timeout_ms {
+        return 18446744073709551615
+    }
+    rt_saturating_add(p.partial_started_at_ms, p.partial_timeout_ms)
+}
+
+priv fn SseParser.fail(mut p: SseParser, message: str) -> Result<Vec<SseEvent>, str> {
+    p.buffer = ""
+    p.partial_started_at_ms = 0
+    p.partial_started = false
+    p.poisoned = true
+    .Err(message.clone())
+}
+
+// Present a clock: clamp regressions to the high-water mark.
+priv fn SseParser.guard_now(mut p: SseParser, now_ms: u64) -> u64 {
+    if now_ms > p.last_now_ms {
+        p.last_now_ms = now_ms
+        now_ms
+    } else {
+        p.last_now_ms
+    }
+}
+
+priv fn SseParser.partial_expired(p: SseParser, now_ms: u64) -> bool {
+    p.partial_timeout_ms > 0 && p.partial_started
+        && now_ms > p.partial_started_at_ms
+        && now_ms - p.partial_started_at_ms > p.partial_timeout_ms
+}
+
+// Reap an expired partial block without waiting for a next chunk:
+// true when a partial block exceeded its deadline and the parser
+// was poisoned (close the connection; reset only on a fresh one).
+// False when nothing is buffered, no deadline is configured, the
+// deadline has not passed, or now_ms is 0 (no clock presented).
+pub fn SseParser.expire_partial(mut p: SseParser, now_ms: u64) -> bool {
+    if p.poisoned || now_ms == 0 { return false }
+    let now_ms = p.guard_now(now_ms)
+    if !p.partial_expired(now_ms) { return false }
+    p.buffer = ""
+    p.partial_started_at_ms = 0
+    p.partial_started = false
+    p.poisoned = true
+    true
+}
+
+// Effective idle deadline after defaulting/clamping (0 = none).
+pub fn SseParser.idle_limit_ms(p: SseParser) -> u64 {
+    p.idle_timeout_ms
+}
+
+// Instant at which the silent stream expires, for scheduling the
+// transport timer that calls expire_idle. 0 when no chunk has
+// been presented with a clock yet or no idle deadline is
+// configured.
+pub fn SseParser.idle_deadline_ms(p: SseParser) -> u64 {
+    if !p.activity_started || p.idle_timeout_ms == 0 {
+        return 0
+    }
+    if p.last_activity_ms
+        > 18446744073709551615 - p.idle_timeout_ms {
+        return 18446744073709551615
+    }
+    p.last_activity_ms + p.idle_timeout_ms
+}
+
+priv fn SseParser.idle_expired(p: SseParser, now_ms: u64) -> bool {
+    p.idle_timeout_ms > 0 && p.activity_started
+        && now_ms > p.last_activity_ms
+        && now_ms - p.last_activity_ms > p.idle_timeout_ms
+}
+
+// Reap a stream silent past its idle deadline without waiting for
+// a next chunk: true when the deadline passed and the parser was
+// poisoned (close the connection; reset only on a fresh one).
+// False when no activity was ever stamped, no deadline is
+// configured, the deadline has not passed, or now_ms is 0.
+// Checking never counts as activity.
+pub fn SseParser.expire_idle(mut p: SseParser, now_ms: u64) -> bool {
+    if p.poisoned || now_ms == 0 { return false }
+    let now_ms = p.guard_now(now_ms)
+    if !p.idle_expired(now_ms) { return false }
+    p.buffer = ""
+    p.partial_started_at_ms = 0
+    p.partial_started = false
+    p.poisoned = true
+    true
 }
 
 fn sse_parse_block(block: str) -> Option<SseEvent> {
@@ -288,21 +505,68 @@ fn sse_take_block(buffer: str) -> (str, u64) {
     ("", 0)
 }
 
+// Feed one chunk without a clock. Chunks carrying only complete
+// blocks are fine; anything that starts or continues a partial
+// block is refused (and poisons, like any protocol error) while a
+// partial deadline is configured, because a clockless path cannot
+// enforce it. Real transports should feed push_at(chunk, now_ms).
 pub fn SseParser.push(mut p: SseParser, chunk: str) -> Result<Vec<SseEvent>, str> {
+    p.push_at(chunk, 0)
+}
+
+// Feed one chunk at time `now_ms` (0 = no clock, with the same
+// fail-closed partial-block refusal as push). A partial block that
+// has already exceeded its deadline errors before the chunk is
+// even examined — a late terminator does not resurrect it — and
+// poisons the parser until reset.
+pub fn SseParser.push_at(mut p: SseParser, chunk: str, now_ms: u64) -> Result<Vec<SseEvent>, str> {
     if p.poisoned {
         return .Err("sse parser is poisoned; reset before reuse")
     }
+    let now_ms = if now_ms == 0 { 0 } else { p.guard_now(now_ms) }
+    if now_ms > 0 && p.partial_expired(now_ms) {
+        return p.fail("sse partial block exceeded its deadline")
+    }
+    if now_ms > 0 && p.idle_expired(now_ms) {
+        // Silence past the idle deadline: a late chunk (or an
+        // empty timer tick) does not resurrect the stream.
+        return p.fail("sse stream idle exceeded its deadline")
+    }
+    if now_ms == 0 && p.idle_timeout_ms > 0 && p.activity_started {
+        // Activity was stamped with a clock, so a clockless chunk
+        // cannot prove the stream is within its idle deadline:
+        // fail closed instead of letting mixing bypass it. A
+        // parser never presented a clock stays clockless-usable.
+        return p.fail(
+            "sse stream with an idle deadline requires push_at with a clock",
+        )
+    }
+    if now_ms > 0 && !chunk.is_empty() {
+        p.last_activity_ms = now_ms
+        p.activity_started = true
+    }
+    let was_partial = !p.buffer.is_empty()
+    if now_ms == 0 && p.partial_timeout_ms > 0 && was_partial {
+        // Continuing (even completing) a partial block clocklessly:
+        // it may already be past its deadline, and a late terminator
+        // must not resurrect it (see push).
+        return p.fail(
+            "sse partial block requires push_at with a clock",
+        )
+    }
     p.buffer.push(chunk)
     let out = Vec.new<SseEvent>()
+    let completed: u64 = 0
     loop {
         let taken = sse_take_block(p.buffer)
         if taken.1 == 0 { break }
+        completed = completed + 1
         let block = taken.0
         p.buffer = p.buffer[taken.1..p.buffer.len()].clone()
         if block.len() > p.max_event_bytes {
-            p.poisoned = true
-            p.buffer = ""
-            return .Err("sse event exceeds cap of ${p.max_event_bytes} bytes")
+            return p.fail(
+                "sse event exceeds cap of ${p.max_event_bytes} bytes",
+            )
         }
         let ev = sse_parse_block(block)
         if ev is .Some(v) { out.push(v) }
@@ -310,9 +574,27 @@ pub fn SseParser.push(mut p: SseParser, chunk: str) -> Result<Vec<SseEvent>, str
     // The cap bounds one event / the unterminated remainder, not a
     // chunk carrying many complete small events.
     if p.buffer.len() > p.max_event_bytes {
-        p.poisoned = true
-        p.buffer = ""
-        return .Err("sse event exceeds cap of ${p.max_event_bytes} bytes")
+        return p.fail(
+            "sse event exceeds cap of ${p.max_event_bytes} bytes",
+        )
+    }
+    if p.buffer.is_empty() {
+        p.partial_started_at_ms = 0
+        p.partial_started = false
+    } else if now_ms == 0 && p.partial_timeout_ms > 0 {
+        // Starts or continues a partial block with no clock to
+        // enforce its deadline: fail closed (see push).
+        return p.fail(
+            "sse partial block requires push_at with a clock",
+        )
+    } else if !was_partial || completed > 0 {
+        // Buffer went empty -> partial remainder, or a block
+        // completed and the remainder is a fresh partial whose bytes
+        // arrived in this chunk: the deadline clock starts now. A
+        // continuing partial with no completion keeps its original
+        // start, so drip bytes never extend it.
+        p.partial_started_at_ms = now_ms
+        p.partial_started = now_ms > 0
     }
     .Ok(out)
 }
@@ -378,6 +660,9 @@ pub fn sse_response_headers(origin: str, allowed_origins: Vec<str>) -> Result<st
 pub fn sse_last_event_id(headers: str) -> Result<u64, str> {
     if headers.len() > WS_MAX_HEAD_BYTES {
         return .Err("request head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    if rt_head_has_bare_cr(headers) {
+        return .Err("bare CR in request head")
     }
     let i: u64 = 0
     loop {
@@ -484,9 +769,10 @@ pub struct SseRequest {
 // Origin. Host must be present and syntactically valid, and
 // allowlisted when allowed_hosts is non-empty (empty accepts any
 // valid Host — prefer the strict variant under more than one name).
-// The returned last_event_id is canonical-parsed here; still bound
-// it against hub.last_envelope_id() (sse_last_event_id_bounded
-// semantics) before trusting it as a resume/ack cursor.
+// The returned last_event_id is canonical-parsed here but not
+// bounded: use sse_check_request_head_bounded (or bound it against
+// hub.last_envelope_id()) before trusting it as a resume/ack
+// cursor. Hub.ack_through also refuses a future cursor in-hub.
 pub fn sse_check_request_head(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<SseRequest, str> {
     sse_check_request_impl(headers, allowed_origins, allowed_hosts, false)
 }
@@ -496,6 +782,40 @@ pub fn sse_check_request_head(headers: str, allowed_origins: Vec<str>, allowed_h
 // confusion), mirroring ws_check_upgrade_request_strict.
 pub fn sse_check_request_head_strict(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<SseRequest, str> {
     sse_check_request_impl(headers, allowed_origins, allowed_hosts, true)
+}
+
+// Bounded variants: the parsed Last-Event-ID cursor is additionally
+// refused when it is ahead of the highest envelope id the hub has
+// issued (pass hub.last_envelope_id()), so the bound cannot be
+// forgotten between head validation and resume/ack use. Prefer
+// these in reconnect handling; the unbounded forms remain for
+// parsing a head before a hub exists.
+pub fn sse_check_request_head_bounded(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, max_issued_id: u64) -> Result<SseRequest, str> {
+    let checked = sse_check_request_impl(
+        headers, allowed_origins, allowed_hosts, false,
+    )
+    let req = match checked {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if req.last_event_id > max_issued_id {
+        return .Err("Last-Event-ID ahead of issued envelopes")
+    }
+    .Ok(req)
+}
+
+pub fn sse_check_request_head_strict_bounded(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, max_issued_id: u64) -> Result<SseRequest, str> {
+    let checked = sse_check_request_impl(
+        headers, allowed_origins, allowed_hosts, true,
+    )
+    let req = match checked {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if req.last_event_id > max_issued_id {
+        return .Err("Last-Event-ID ahead of issued envelopes")
+    }
+    .Ok(req)
 }
 
 fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, require_host_allowlist: bool) -> Result<SseRequest, str> {
@@ -514,6 +834,9 @@ fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts
     }
     if headers.len() > WS_MAX_HEAD_BYTES {
         return .Err("request head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    if rt_head_has_bare_cr(headers) {
+        return .Err("bare CR in request head")
     }
     let i: u64 = 0
     loop {
@@ -592,6 +915,9 @@ fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts
             cursor = value.clone()
             has_cursor = true
         }
+    }
+    if !ended {
+        return .Err("unterminated request head")
     }
     if host.is_empty() { return .Err("missing Host header") }
     if !ws_valid_host(host) { return .Err("invalid Host header") }

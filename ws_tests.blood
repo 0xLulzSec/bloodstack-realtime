@@ -203,7 +203,7 @@ test "fragmentation reassembly with interleaved ping" {
         masked: false,
         payload: full.slice(0, 2),
     }
-    let step1 = r.push(first)
+    let step1 = r.push_at(first, 1000)
     assert step1 is .Ok(_)
     if step1 is .Ok(v) { assert v is .None }
     assert r.in_fragment()
@@ -213,7 +213,7 @@ test "fragmentation reassembly with interleaved ping" {
         masked: false,
         payload: std.bytes.of_str("hb"),
     }
-    let step2 = r.push(ping)
+    let step2 = r.push_at(ping, 1000)
     if step2 is .Ok(v) {
         assert v is .Some(_)
         if v is .Some(msg) { assert msg.opcode == WS_OP_PING }
@@ -224,7 +224,7 @@ test "fragmentation reassembly with interleaved ping" {
         masked: false,
         payload: full.slice(2, full.len()),
     }
-    let step3 = r.push(last)
+    let step3 = r.push_at(last, 1000)
     if step3 is .Ok(v) {
         assert v is .Some(_)
         if v is .Some(msg) {
@@ -254,14 +254,14 @@ test "reassembler protocol errors" {
         masked: false,
         payload: [1, 2, 3],
     }
-    assert r.push(start) is .Ok(_)
+    assert r.push_at(start, 1000) is .Ok(_)
     let clash = WsFrame {
         fin: true,
         opcode: WS_OP_TEXT,
         masked: false,
         payload: [65],
     }
-    assert r.push(clash) is .Err(_)
+    assert r.push_at(clash, 1000) is .Err(_)
     assert r.buffered_bytes() == 0
     r.reset()
     let start2 = WsFrame {
@@ -270,14 +270,14 @@ test "reassembler protocol errors" {
         masked: false,
         payload: [1, 2, 3],
     }
-    assert r.push(start2) is .Ok(_)
+    assert r.push_at(start2, 1000) is .Ok(_)
     let over = WsFrame {
         fin: true,
         opcode: WS_OP_CONTINUATION,
         masked: false,
         payload: [4, 5],
     }
-    assert r.push(over) is .Err(_)
+    assert r.push_at(over, 1000) is .Err(_)
     // Invalid UTF-8 in a complete text message.
     let r2 = WsReassembler.new(0)
     let bad = WsFrame {
@@ -336,7 +336,7 @@ test "upgrade request validation" {
     }
     // Header names and tokens are case-insensitive; a non-browser
     // client without Origin is fine when no allowlist is configured.
-    let lower = "GET / HTTP/1.1\nupgrade: WebSocket\nconnection: upgrade\nhost: example.com\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\nsec-websocket-version: 13\n"
+    let lower = "GET / HTTP/1.1\nupgrade: WebSocket\nconnection: upgrade\nhost: example.com\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\nsec-websocket-version: 13\n\n"
     assert ws_check_upgrade_request(lower, Vec.new<str>(), Vec.new<str>()) is .Ok(_)
     assert ws_check_upgrade_request("POST / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
     assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
@@ -695,4 +695,42 @@ test "security data frame resets consecutive ping count" {
         payload: Vec.new<u8>(),
     }
     assert r.push(close) is .Ok(_)
+}
+
+test "security clockless push cannot bypass fragment deadline" {
+    let r = WsReassembler.new(0)
+    let start = WsFrame { fin: false, opcode: WS_OP_BINARY, masked: false, payload: [1] }
+    assert r.push(start) is .Err(_)
+    let r2 = WsReassembler.new_limited(0, 0, 1000)
+    assert r2.push_at(start, 100) is .Ok(_)
+    let last = WsFrame { fin: true, opcode: WS_OP_CONTINUATION, masked: false, payload: [2] }
+    assert r2.push(last) is .Err(_)
+    let single = WsFrame { fin: true, opcode: WS_OP_TEXT, masked: false, payload: std.bytes.of_str("hi") }
+    let r3 = WsReassembler.new(0)
+    assert r3.push(single) is .Ok(_)
+    // push_at with a zero clock is the same clockless path.
+    let r4 = WsReassembler.new(0)
+    assert r4.push_at(start, 0) is .Err(_)
+    // An explicit zero deadline opts out: clockless fragmentation
+    // remains available to callers who chose no deadline.
+    let r5 = WsReassembler.new_limited(0, 0, 0)
+    assert r5.push(start) is .Ok(_)
+    assert r5.push(last) is .Ok(_)
+}
+
+test "audit bare cr smuggling and unterminated head refused" {
+    let none = Vec.new<str>()
+    // Bare CR inside a header value: one header here, a smuggled
+    // Cookie header to a parser that treats CR as a terminator.
+    assert ws_check_upgrade_request(
+        w_head("X-Test: a\rCookie: session=evil\r\n"), none, none,
+    ) is .Err(_)
+    assert ws_check_upgrade_request(
+        w_head("X-Test: a\rHost: evil.example\r\n"), none, none,
+    ) is .Err(_)
+    // No blank-line terminator: an incomplete head is not a head.
+    let unterminated = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n"
+    assert ws_check_upgrade_request(unterminated, none, none) is .Err(_)
+    // The same head properly terminated still passes.
+    assert ws_check_upgrade_request("${unterminated}\r\n", none, none) is .Ok(_)
 }

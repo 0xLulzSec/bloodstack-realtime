@@ -11,7 +11,7 @@ set -u
 export PATH="$HOME/.blood/bin:$PATH"
 BLOOD_BIN="${BLOOD_BIN:-blood}"
 cd "$(dirname "$0")" || exit 1
-TMP="$(mktemp -d /tmp/bloodstack-realtime-smoke.XXXXXX)"
+TMP="$(mktemp -d "${TMPDIR:-/tmp}/bloodstack-realtime-smoke.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 fails=0
 
@@ -39,6 +39,7 @@ budi outbox drained=2
 ws frame status=ok consumed=140 of 140 bytes
 round-trip event=chat.message room=chat:42 payload=halo semua
 sse bytes=166
+sse head path=/events host=api.example.com cursor=1
 accept=s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 expired=1 remaining=1 presence=1
 stats sends=2 queued=2 dropped=0 expired=1

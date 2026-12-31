@@ -438,8 +438,9 @@ pub struct WsReassembler {
 
 // Default limits: 1 MiB message (or the given cap, clamped to the
 // 16 MiB ceiling), 1024 fragments, and a 30 s fragment deadline
-// enforced by push_at. push() has no clock and cannot enforce the
-// deadline — feed push_at in any real transport.
+// enforced by push_at. Clockless push() cannot enforce the deadline,
+// so it fails closed on fragmented messages (see push): feed
+// push_at in any real transport.
 pub fn WsReassembler.new(max_message_bytes: u64) -> WsReassembler {
     WsReassembler.new_limited(
         max_message_bytes, 0, WS_DEFAULT_FRAGMENT_TIMEOUT_MS,
@@ -528,18 +529,22 @@ fn ws_finish_message(opcode: u64, payload: Vec<u8>) -> Result<WsMessage, str> {
     }
 }
 
-// Feed one decoded frame. Returns Ok(Some(message)) for a complete
-// data message and for each control frame (control frames may arrive
-// interleaved inside a fragmented message and pass straight through),
-// Ok(None) while a fragmented message is still incomplete, and Err on
-// a protocol violation: continuation without a start, a new data frame
-// mid-fragment, or a message over the byte cap.
+// Feed one decoded frame without a clock. Complete single-frame
+// messages and control frames outside a fragment are fine; anything
+// that starts or continues a fragmented message is refused (and
+// poisons, like any protocol error) while a fragment deadline is
+// configured, because a clockless path cannot enforce it — mixing
+// push_at for the first fragment with push() for the rest was a
+// deadline bypass. With an explicit zero deadline
+// (new_limited(..., 0)) clockless fragmentation stays allowed.
+// Real transports should feed push_at(frame, now_ms).
 pub fn WsReassembler.push(mut r: WsReassembler, frame: WsFrame) -> Result<Option<WsMessage>, str> {
     r.push_at(frame, 0)
 }
 
-// Feed one decoded frame at time `now_ms` (0 = no clock; the
-// fragment deadline is then unenforced). Frames are re-validated
+// Feed one decoded frame at time `now_ms` (0 = no clock, with the
+// same fail-closed fragmented-message refusal as push). Frames are
+// re-validated
 // here rather than trusted: a hand-built WsFrame with an unknown
 // opcode, a fragmented or oversized control frame, or a bad close
 // payload is refused exactly as the wire decoder would refuse it.
@@ -558,6 +563,13 @@ pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) 
         && now_ms > r.started_at_ms
         && now_ms - r.started_at_ms > r.fragment_timeout_ms {
         return r.fail("fragmented message exceeded its deadline")
+    }
+    if now_ms == 0 && r.fragment_timeout_ms > 0
+        && (r.active
+            || (!frame.fin && !ws_is_control(frame.opcode))) {
+        return r.fail(
+            "fragmented message requires push_at with a clock",
+        )
     }
     if ws_is_control(frame.opcode) {
         if frame.opcode == WS_OP_PING || frame.opcode == WS_OP_PONG {
@@ -956,6 +968,24 @@ pub fn ws_check_upgrade_request_strict(headers: str, allowed_origins: Vec<str>, 
     ws_check_upgrade_impl(headers, allowed_origins, allowed_hosts, true)
 }
 
+// A CR that is not part of a CRLF pair is a parser-differential
+// smuggling shape: some proxies/servers treat a bare CR as a line
+// terminator, so "X-Test: a\rCookie: evil" would be one harmless
+// header here and a second, credential-bearing header there. LF-only
+// heads stay accepted; every CR must be followed by LF.
+fn rt_head_has_bare_cr(headers: str) -> bool {
+    let i: u64 = 0
+    loop {
+        if i >= headers.len() { break }
+        if headers.byte(i) == 13
+            && (i + 1 >= headers.len() || headers.byte(i + 1) != 10) {
+            return true
+        }
+        i = i + 1
+    }
+    false
+}
+
 fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, require_host_allowlist: bool) -> Result<WsUpgrade, str> {
     if require_host_allowlist && allowed_hosts.is_empty() {
         return .Err("no host allowlist configured")
@@ -972,6 +1002,9 @@ fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts:
     }
     if headers.len() > WS_MAX_HEAD_BYTES {
         return .Err("handshake head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    if rt_head_has_bare_cr(headers) {
+        return .Err("bare CR in handshake head")
     }
     let i: u64 = 0
     loop {
@@ -1076,6 +1109,9 @@ fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts:
             protocol = value.clone()
             has_protocol = true
         }
+    }
+    if !ended {
+        return .Err("unterminated handshake head")
     }
     if host.is_empty() { return .Err("missing Host header") }
     if !ws_valid_host(host) { return .Err("invalid Host header") }
