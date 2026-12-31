@@ -1,5 +1,14 @@
 namespace bloodstack_realtime
 
+// Broadly-scoped principal for the behaviour tests; the auth tests
+// below mint narrow principals explicitly.
+fn t_principal(user: str) -> Principal {
+    principal_with_scopes(
+        principal(user, "sess-${user}"),
+        ["join:*", "subscribe:#", "publish:#", "send:*", "broadcast:*"],
+    )
+}
+
 fn t_id(r: Result<u64, str>) -> u64 {
     match r { .Ok(v) => v, .Err(_) => 0 }
 }
@@ -43,8 +52,8 @@ fn t_small_config(policy: BackpressurePolicy, max_messages: u64, max_bytes: u64)
 
 test "connect assigns ids and emits presence events" {
     let hub = Hub.new()
-    let a = t_id(hub.connect("ana", 1000))
-    let b = t_id(hub.connect("budi", 1000))
+    let a = t_id(hub.connect(t_principal("ana"), 1000))
+    let b = t_id(hub.connect(t_principal("budi"), 1000))
     assert a == 1 && b == 2
     assert hub.connection_count() == 2
     assert hub.is_connected(a)
@@ -67,17 +76,17 @@ test "invalid user and connection limit are refused" {
     let cfg = default_config()
     cfg.max_connections = 1
     let hub = Hub.with_config(cfg)
-    assert hub.connect("", 0) is .Err(_)
-    assert hub.connect("bad\nuser", 0) is .Err(_)
-    assert t_id(hub.connect("ana", 0)) == 1
-    assert hub.connect("budi", 0) is .Err(_)
+    assert hub.connect(t_principal(""), 0) is .Err(_)
+    assert hub.connect(t_principal("bad\nuser"), 0) is .Err(_)
+    assert t_id(hub.connect(t_principal("ana"), 0)) == 1
+    assert hub.connect(t_principal("budi"), 0) is .Err(_)
 }
 
 test "rooms create join leave capacity and close" {
     let hub = Hub.new()
-    let a = t_id(hub.connect("ana", 100))
-    let b = t_id(hub.connect("budi", 100))
-    let c = t_id(hub.connect("citra", 100))
+    let a = t_id(hub.connect(t_principal("ana"), 100))
+    let b = t_id(hub.connect(t_principal("budi"), 100))
+    let c = t_id(hub.connect(t_principal("citra"), 100))
     assert t_bool(hub.create_room("chat:42", 2, 100))
     assert !t_bool(hub.create_room("chat:42", 2, 100))
     assert t_bool(hub.join(a, "chat:42", 100))
@@ -105,7 +114,7 @@ test "room limit and invalid names" {
     let cfg = default_config()
     cfg.max_rooms = 1
     let hub = Hub.with_config(cfg)
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     assert hub.create_room("bad room!", 0, 0) is .Err(_)
     assert hub.create_room("-ok_name:1.2", 0, 0) is .Ok(_)
     assert hub.join(a, "second", 0) is .Err(_)
@@ -118,9 +127,9 @@ test "room limit and invalid names" {
 
 test "presence aggregates devices and status rank" {
     let hub = Hub.new()
-    let phone = t_id(hub.connect("ana", 100))
-    let laptop = t_id(hub.connect("ana", 200))
-    let budi = t_id(hub.connect("budi", 200))
+    let phone = t_id(hub.connect(t_principal("ana"), 100))
+    let laptop = t_id(hub.connect(t_principal("ana"), 200))
+    let budi = t_id(hub.connect(t_principal("budi"), 200))
     let _ = hub.join(phone, "room1", 200)
     let _ = hub.join(laptop, "room1", 200)
     let _ = hub.join(budi, "room1", 200)
@@ -150,9 +159,9 @@ test "presence aggregates devices and status rank" {
 
 test "broadcast except drain peek and clear" {
     let hub = Hub.new()
-    let a = t_id(hub.connect("ana", 100))
-    let b = t_id(hub.connect("budi", 100))
-    let c = t_id(hub.connect("citra", 100))
+    let a = t_id(hub.connect(t_principal("ana"), 100))
+    let b = t_id(hub.connect(t_principal("budi"), 100))
+    let c = t_id(hub.connect(t_principal("citra"), 100))
     let d = t_delivery(hub.broadcast_except(a, envelope("notice", "hi"), 1000))
     assert d.targeted == 2 && d.queued == 2 && d.dropped == 0
     assert hub.outbox_len(a) == 0
@@ -174,8 +183,8 @@ test "broadcast except drain peek and clear" {
 
 test "room broadcast sets room sequence and excludes sender" {
     let hub = Hub.new()
-    let a = t_id(hub.connect("ana", 0))
-    let b = t_id(hub.connect("budi", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
     let _ = hub.join(a, "r", 0)
     let _ = hub.join(b, "r", 0)
     let d1 = t_delivery(hub.broadcast_room_except("r", a, envelope("chat.message", "one"), 10))
@@ -191,9 +200,9 @@ test "room broadcast sets room sequence and excludes sender" {
 
 test "send to connection and user fan out to devices" {
     let hub = Hub.new()
-    let phone = t_id(hub.connect("ana", 0))
-    let laptop = t_id(hub.connect("ana", 0))
-    let _ = t_id(hub.connect("budi", 0))
+    let phone = t_id(hub.connect(t_principal("ana"), 0))
+    let laptop = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = t_id(hub.connect(t_principal("budi"), 0))
     let d = t_delivery(hub.send_to_user("ana", envelope("dm", "hi"), 5))
     assert d.targeted == 2 && d.queued == 2
     assert hub.outbox_len(phone) == 1 && hub.outbox_len(laptop) == 1
@@ -229,14 +238,14 @@ test "subscribe unsubscribe limits and dedup" {
     let cfg = default_config()
     cfg.max_subscriptions_per_connection = 2
     let hub = Hub.with_config(cfg)
-    let a = t_id(hub.connect("ana", 0))
-    let b = t_id(hub.connect("budi", 0))
-    assert t_bool(hub.subscribe(a, "chat.#"))
-    assert !t_bool(hub.subscribe(a, "chat.#"))
-    assert t_bool(hub.subscribe(a, "chat.*.messages"))
-    assert hub.subscribe(a, "extra.#") is .Err(_)
-    assert hub.subscribe(a, "bad..pattern") is .Err(_)
-    assert t_bool(hub.subscribe(b, "chat.42.messages"))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    assert t_bool(hub.subscribe(a, "chat.#", 0))
+    assert !t_bool(hub.subscribe(a, "chat.#", 0))
+    assert t_bool(hub.subscribe(a, "chat.*.messages", 0))
+    assert hub.subscribe(a, "extra.#", 0) is .Err(_)
+    assert hub.subscribe(a, "bad..pattern", 0) is .Err(_)
+    assert t_bool(hub.subscribe(b, "chat.42.messages", 0))
     // Ana matches through two patterns but is listed once.
     assert hub.subscriber_count("chat.42.messages") == 2
     assert hub.unsubscribe(a, "chat.#")
@@ -248,10 +257,10 @@ test "subscribe unsubscribe limits and dedup" {
 
 test "publish and publish from fill sender" {
     let hub = Hub.new()
-    let a = t_id(hub.connect("ana", 0))
-    let b = t_id(hub.connect("budi", 0))
-    let _ = hub.subscribe(a, "news.#")
-    let _ = hub.subscribe(b, "news.tech")
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.subscribe(a, "news.#", 0)
+    let _ = hub.subscribe(b, "news.tech", 0)
     let d = t_delivery(hub.publish_from(a, "news.tech", envelope("story", "s1"), 50))
     assert d.targeted == 2
     let got = hub.drain(b, 0)
@@ -311,7 +320,7 @@ test "envelope validation on send" {
     let cfg = default_config()
     cfg.max_payload_bytes = 4
     let hub = Hub.with_config(cfg)
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     assert hub.send_to(a, envelope("ok", "12345"), 0) is .Err(_)
     assert hub.send_to(a, envelope("bad event", "x"), 0) is .Err(_)
     assert hub.send_to(a, envelope("ok", "1234"), 0) is .Ok(_)
@@ -319,7 +328,7 @@ test "envelope validation on send" {
 
 test "backpressure drop oldest evicts head" {
     let hub = Hub.with_config(t_small_config(.DropOldest, 2, 100000))
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     let _ = hub.send_to(a, envelope("m", "1"), 0)
     let _ = hub.send_to(a, envelope("m", "2"), 0)
     let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
@@ -331,7 +340,7 @@ test "backpressure drop oldest evicts head" {
 
 test "backpressure drop newest keeps head" {
     let hub = Hub.with_config(t_small_config(.DropNewest, 2, 100000))
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     let _ = hub.send_to(a, envelope("m", "1"), 0)
     let _ = hub.send_to(a, envelope("m", "2"), 0)
     let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
@@ -342,7 +351,7 @@ test "backpressure drop newest keeps head" {
 
 test "backpressure coalesce latest replaces same stream" {
     let hub = Hub.with_config(t_small_config(.CoalesceLatest, 2, 100000))
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     let _ = hub.send_to(a, envelope_in_room("typing", "r", "ana typing"), 0)
     let _ = hub.send_to(a, envelope("chat.message", "hello"), 0)
     let d = t_delivery(hub.send_to(a, envelope_in_room("typing", "r", "ana still typing"), 1))
@@ -357,8 +366,8 @@ test "backpressure coalesce latest replaces same stream" {
 
 test "backpressure disconnect cuts off slow consumer" {
     let hub = Hub.with_config(t_small_config(.Disconnect, 1, 100000))
-    let slow = t_id(hub.connect("slow", 0))
-    let fast = t_id(hub.connect("fast", 0))
+    let slow = t_id(hub.connect(t_principal("slow"), 0))
+    let fast = t_id(hub.connect(t_principal("fast"), 0))
     let _ = hub.join(slow, "r", 0)
     let _ = hub.join(fast, "r", 0)
     let _ = hub.drain_events(0)
@@ -391,7 +400,7 @@ test "backpressure byte cap and oversize envelope" {
     let probe = envelope("m", t_repeat("x", 10))
     let size = envelope_size(probe)
     let hub = Hub.with_config(t_small_config(.DropOldest, 100, size))
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     let _ = hub.send_to(a, envelope("m", t_repeat("x", 10)), 0)
     let d = t_delivery(hub.send_to(a, envelope("m", t_repeat("y", 10)), 0))
     assert d.queued == 1 && d.dropped == 1
@@ -407,8 +416,8 @@ test "heartbeat due pings touch deadline and sweep" {
     cfg.heartbeat_interval_ms = 1000
     cfg.heartbeat_timeout_ms = 3000
     let hub = Hub.with_config(cfg)
-    let a = t_id(hub.connect("ana", 0))
-    let b = t_id(hub.connect("budi", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
     let _ = hub.join(a, "r", 0)
     let _ = hub.join(b, "r", 0)
     assert hub.due_pings(500).len() == 0
@@ -463,7 +472,7 @@ test "config normalization and name parsers" {
 
 test "stats count sends queued and dropped" {
     let hub = Hub.with_config(t_small_config(.DropNewest, 1, 100000))
-    let a = t_id(hub.connect("ana", 0))
+    let a = t_id(hub.connect(t_principal("ana"), 0))
     let _ = hub.send_to(a, envelope("m", "1"), 0)
     let _ = hub.send_to(a, envelope("m", "2"), 0)
     let stats = hub.stats()
@@ -471,4 +480,212 @@ test "stats count sends queued and dropped" {
     assert stats.queued_total == 1
     assert stats.dropped_total == 1
     assert stats.connections == 1
+}
+
+test "auth default deny without scopes" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(principal("ana", "sess-a"), 100))
+    let b = t_id(hub.connect(t_principal("budi"), 100))
+    assert a > 0
+    // No scopes: every client-originated operation is refused.
+    assert hub.join(a, "chat:42", 100) is .Err(_)
+    assert hub.room_count() == 0
+    assert hub.subscribe(a, "#", 100) is .Err(_)
+    assert hub.subscribe(a, "chat.#", 100) is .Err(_)
+    assert hub.publish_from(a, "chat.42.messages", envelope("m", "x"), 100) is .Err(_)
+    assert hub.broadcast_except(a, envelope("m", "x"), 100) is .Err(_)
+    assert hub.send_to_from(a, b, envelope("dm", "x"), 100) is .Err(_)
+    assert hub.outbox_len(b) == 0
+    assert hub.subscriptions(a).len() == 0
+}
+
+test "auth join scopes and tenant isolation" {
+    let hub = Hub.new()
+    let ana = principal_in_tenant(
+        principal_with_scopes(principal("ana", "sess-a"), ["join:acme:*"]),
+        "acme",
+    )
+    let a = t_id(hub.connect(ana, 0))
+    assert t_bool(hub.join(a, "acme:lobby", 0))
+    // Another tenant's room and a bare prefix are both refused, and
+    // the refused join does not auto-create the room.
+    assert hub.join(a, "globex:lobby", 0) is .Err(_)
+    assert hub.join(a, "acme", 0) is .Err(_)
+    assert hub.room("globex:lobby") is .None
+    assert principal_can_join(ana, "acme:chat:42")
+    assert !principal_can_join(ana, "globex:chat:42")
+    // Exact-room grant.
+    let b = t_id(hub.connect(
+        principal_with_scopes(principal("budi", "sess-b"), ["join:acme:lobby"]), 0,
+    ))
+    assert t_bool(hub.join(b, "acme:lobby", 0))
+    assert hub.join(b, "acme:other", 0) is .Err(_)
+}
+
+test "auth subscribe scope cannot widen" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(principal_with_scopes(
+        principal("ana", "sess-a"), ["subscribe:chat.*.messages"],
+    ), 0))
+    assert t_bool(hub.subscribe(a, "chat.42.messages", 0))
+    assert hub.subscribe(a, "chat.#", 0) is .Err(_)
+    assert hub.subscribe(a, "#", 0) is .Err(_)
+    assert hub.subscribe(a, "chat.*.presence", 0) is .Err(_)
+    let b = t_id(hub.connect(principal_with_scopes(
+        principal("budi", "sess-b"), ["subscribe:chat.#"],
+    ), 0))
+    assert t_bool(hub.subscribe(b, "chat.*.messages", 0))
+    assert t_bool(hub.subscribe(b, "chat.#", 0))
+    assert hub.subscribe(b, "#", 0) is .Err(_)
+    assert pattern_covers("chat.#", "chat")
+    assert !pattern_covers("chat.*", "chat")
+    assert !pattern_covers("*", "#")
+    assert pattern_covers("#", "#")
+    assert pattern_covers("chat.*.#", "chat.42")
+    assert !pattern_covers("chat.*", "chat.#")
+}
+
+test "auth publish scope and forged sender stamped over" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(principal_with_scopes(
+        principal("ana", "sess-a"), ["publish:acme.#"],
+    ), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.subscribe(b, "#", 0)
+    // Publishing into another tenant's topic is refused, nothing queued.
+    assert hub.publish_from(a, "globex.news", envelope("story", "x"), 10) is .Err(_)
+    assert hub.outbox_len(b) == 0
+    // A decoded client envelope claiming to be admin from the past
+    // is stamped with the real sender and the hub clock.
+    let forged_r = decode_envelope(
+        "{\"v\":1,\"id\":99,\"event\":\"story\",\"from\":777,\"user\":\"admin\",\"payload\":\"hi\",\"ts\":1}",
+    )
+    assert forged_r is .Ok(_)
+    if forged_r is .Ok(forged) {
+        let d = t_delivery(hub.publish_from(a, "acme.news", forged, 5000))
+        assert d.targeted == 1
+        let got = hub.drain(b, 0)
+        assert got.len() == 1
+        assert got[0].from_user == "ana"
+        assert got[0].from_connection == a
+        assert got[0].ts_ms == 5000
+        assert got[0].id != 99
+    }
+}
+
+test "auth room broadcast requires membership and stamps sender" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let outsider = t_id(hub.connect(t_principal("citra"), 0))
+    let _ = hub.join(a, "chat:42", 0)
+    let _ = hub.join(b, "chat:42", 0)
+    // Non-member cannot inject into the room.
+    assert hub.broadcast_room_except("chat:42", outsider, envelope("chat.message", "spam"), 10) is .Err(_)
+    assert hub.outbox_len(b) == 0
+    // Member's forged sender fields are overwritten.
+    let forged = envelope("chat.message", "halo")
+    forged.from_user = "admin"
+    forged.from_connection = 777
+    forged.ts_ms = 1
+    let d = t_delivery(hub.broadcast_room_except("chat:42", a, forged, 9000))
+    assert d.targeted == 1
+    let got = hub.drain(b, 0)
+    assert got[0].from_user == "ana"
+    assert got[0].from_connection == a
+    assert got[0].ts_ms == 9000
+    // Broadcast and DM scopes are enforced the same way.
+    let quiet = t_id(hub.connect(principal_with_scopes(
+        principal("dodi", "sess-d"), ["send:budi"],
+    ), 0))
+    assert hub.broadcast_except(quiet, envelope("m", "x"), 10) is .Err(_)
+    assert hub.send_to_from(quiet, a, envelope("dm", "x"), 10) is .Err(_)
+    let dm = envelope("dm", "hai")
+    dm.from_user = "admin"
+    assert hub.send_to_from(quiet, b, dm, 11) is .Ok(_)
+    let inbox = hub.drain(b, 0)
+    assert inbox.len() == 1 && inbox[0].from_user == "dodi"
+}
+
+test "auth expired principal refused at connect and mid-session" {
+    let hub = Hub.new()
+    let expired = principal_expiring(
+        principal_with_scopes(principal("ana", "sess-a"), ["join:*", "publish:#"]),
+        1000,
+    )
+    assert hub.connect(expired, 1000) is .Err(_)
+    assert hub.connect(expired, 5000) is .Err(_)
+    let a = t_id(hub.connect(expired, 500))
+    assert a > 0
+    assert t_bool(hub.join(a, "lobby", 999))
+    // At expiry the credential is dead even though heartbeat is fresh.
+    assert hub.join(a, "other", 1000) is .Err(_)
+    assert hub.publish_from(a, "news.tech", envelope("m", "x"), 1000) is .Err(_)
+    assert hub.subscribe(a, "news.#", 1000) is .Err(_)
+    assert !hub.touch(a, 1000)
+    assert hub.set_status(a, .Away, 1000) is .Err(_)
+    let swept = hub.sweep(1000)
+    assert swept.len() == 1 && swept[0] == a
+    assert !hub.is_connected(a)
+    let kinds = Vec.new<str>()
+    for e in hub.drain_events(0) {
+        if e.kind == "expired" { kinds.push(e.status.clone()) }
+    }
+    assert kinds.len() == 1 && kinds[0] == "auth_expired"
+}
+
+test "auth revoked session cut and cannot reconnect" {
+    let hub = Hub.new()
+    let phone = t_id(hub.connect(t_principal("ana"), 0))
+    let laptop = t_id(hub.connect(principal_with_scopes(
+        principal("ana", "sess-ana-2"), ["join:*"],
+    ), 0))
+    let _ = hub.join(phone, "lobby", 0)
+    assert hub.revoke_session("sess-ana", 100) == 1
+    assert !hub.is_connected(phone)
+    assert hub.is_connected(laptop)
+    assert hub.is_revoked("sess-ana")
+    assert hub.room_member_count("lobby") == 0
+    // Same session cannot reconnect; a fresh login session can.
+    assert hub.connect(t_principal("ana"), 200) is .Err(_)
+    assert hub.join(phone, "lobby", 200) is .Err(_)
+    let fresh = t_id(hub.connect(principal_with_scopes(
+        principal("ana", "sess-ana-3"), ["join:*"],
+    ), 200))
+    assert fresh > 0
+    assert t_bool(hub.join(fresh, "lobby", 200))
+    // disconnect_user cuts every device without revoking sessions.
+    assert hub.disconnect_user("ana", 300, "logout") == 2
+    assert hub.connection_count() == 0
+    assert hub.connect(principal_with_scopes(
+        principal("ana", "sess-ana-3"), ["join:*"],
+    ), 400) is .Ok(_)
+}
+
+test "auth malformed principal and scopes fail closed" {
+    let hub = Hub.new()
+    assert hub.connect(principal("ana", ""), 0) is .Err(_)
+    assert hub.connect(principal_in_tenant(principal("ana", "s1"), "bad tenant!"), 0) is .Err(_)
+    assert hub.connect(principal_with_scopes(principal("ana", "s1"), ["admin:*"]), 0) is .Err(_)
+    assert hub.connect(principal_with_scopes(principal("ana", "s1"), ["join:"]), 0) is .Err(_)
+    assert hub.connect(principal_with_scopes(principal("ana", "s1"), ["subscribe:chat.#.x"]), 0) is .Err(_)
+    assert hub.connect(principal_with_scopes(principal("ana", "s1"), ["publish:bad..topic"]), 0) is .Err(_)
+    assert hub.connect(principal_with_scopes(principal("ana", "s1"), ["broadcast:all"]), 0) is .Err(_)
+    assert hub.connection_count() == 0
+    assert valid_scope("join:chat:42")
+    assert valid_scope("join:chat:*")
+    assert valid_scope("subscribe:#")
+    assert !valid_scope("join")
+    assert !valid_scope(":chat")
+    // Snapshot exposes the verified identity for the caller.
+    let a = t_id(hub.connect(principal_in_tenant(
+        principal_with_scopes(principal("ana", "sess-a"), ["join:lobby"]),
+        "acme",
+    ), 0))
+    let snap = hub.connection(a)
+    if snap is .Some(v) {
+        assert v.tenant == "acme"
+        assert v.session_id == "sess-a"
+        assert v.scopes.len() == 1
+    }
 }

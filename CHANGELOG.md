@@ -3,6 +3,44 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
+## Unreleased
+
+### Added
+
+- Principal/scope authorization: `Principal` (user, tenant, session
+  id, expiry, scopes), `join:` / `subscribe:` / `publish:` / `send:` /
+  `broadcast:*` scopes checked default-deny on every
+  client-originated operation, `pattern_covers` so a subscribe grant
+  cannot be widened, hub-stamped `from_connection` / `from_user` /
+  `ts_ms` on client sends, room-membership enforcement for
+  `broadcast_room_except`, `send_to_from`, session revocation
+  (`revoke_session`, `disconnect_user`), and principal expiry
+  enforced at connect, per operation, and in `sweep`.
+- WebSocket handshake hardening: `WsUpgrade`, Origin allowlist
+  (CSWSH defense; absent/`null`/unlisted origins refused, and any
+  Origin refused when no allowlist is configured), Host validation
+  and allowlist, request-line grammar, duplicate critical-header
+  refusal, head/header-count caps, RFC 7230 token subprotocols with
+  offer-checked selection (`ws_select_subprotocol`,
+  `ws_handshake_response_selected`), and unknown mask modes failing
+  closed.
+- 11 negative auth/Origin tests (47 total).
+
+### Changed
+
+- Breaking: `hub.connect(user, now_ms)` is now
+  `hub.connect(principal, now_ms)` — identity comes from the caller's
+  auth layer, never a bare user string; `hub.subscribe` takes
+  `now_ms`; `ws_check_upgrade_request(headers, allowed_origins,
+  allowed_hosts)` returns `WsUpgrade` instead of the bare key.
+  `send_to` / `send_to_user` / `broadcast` / `broadcast_room` /
+  `publish` are documented trusted server operations.
+
+- Library shape for registry listing (bloodbank): removed `entry` from the
+  library manifest, declared `caps: []` (smallest true set; see manifest),
+  moved the example program to the `examples/` workspace member, and pinned
+  the toolchain in `workspace.blood`.
+
 ## [0.1.0] - 2026-12-31
 
 ### Added

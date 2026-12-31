@@ -3,7 +3,7 @@
 The package example lives in `../main.blood` and runs with:
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
 It connects two users, joins them to a room, subscribes one to a topic

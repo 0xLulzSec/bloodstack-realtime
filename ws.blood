@@ -252,6 +252,10 @@ pub fn ws_decode_frame(data: Vec<u8>, max_payload: u64, mask_mode: u64) -> WsDec
     let len_code = b1 & 127
     if rsv != 0 { return ws_error("rsv bits set without a negotiated extension") }
     if !ws_valid_opcode(opcode) { return ws_error("unknown websocket opcode: ${opcode}") }
+    if mask_mode != WS_MASK_ANY && mask_mode != WS_MASK_REQUIRE
+        && mask_mode != WS_MASK_FORBID {
+        return ws_error("unknown mask mode: ${mask_mode}")
+    }
     if mask_mode == WS_MASK_REQUIRE && !masked {
         return ws_error("client frame is not masked")
     }
@@ -471,13 +475,34 @@ pub fn ws_accept_key(client_key: str) -> Result<str, str> {
     .Ok(std.enc.base64_str(bytes, .Standard))
 }
 
+// RFC 7230 token grammar (tchar), used for header names and
+// subprotocol names: alphanumerics plus !#$%&'*+-.^_`|~ — notably
+// not ':' or separators, so a token can never smuggle a header.
+pub fn ws_valid_token(token: str) -> bool {
+    if token.is_empty() || token.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= token.len() { break }
+        let b = token.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57)
+            || b == 33 || b == 35 || b == 36 || b == 37 || b == 38
+            || b == 39 || b == 42 || b == 43 || b == 45 || b == 46
+            || b == 94 || b == 95 || b == 96 || b == 124 || b == 126
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
 // The 101 response head. An empty subprotocol omits the header; a
-// non-empty one must be a single token the server selected from the
-// client's offer.
+// non-empty one must be a single token. Prefer
+// ws_handshake_response_selected, which also proves the token was
+// one the client offered.
 pub fn ws_handshake_response(client_key: str, subprotocol: str) -> Result<str, str> {
     let accept_r = ws_accept_key(client_key)
     let accept = match accept_r { .Ok(v) => v, .Err(m) => return .Err(m) }
-    if !subprotocol.is_empty() && !valid_name(subprotocol) {
+    if !subprotocol.is_empty() && !ws_valid_token(subprotocol) {
         return .Err("invalid subprotocol token")
     }
     let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n"
@@ -488,23 +513,186 @@ pub fn ws_handshake_response(client_key: str, subprotocol: str) -> Result<str, s
     .Ok(out)
 }
 
-fn ws_header_value(headers: str, want: str) -> Option<str> {
-    for line in headers.lines() {
-        let i: u64 = 0
-        let colon: i64 = -1
-        loop {
-            if i >= line.len() { break }
-            if line.byte(i) == 58 { colon = i.to_i64(); break }
-            i = i + 1
-        }
-        if colon <= 0 { continue }
-        let name = line[0..colon.to_u64()].trim()
-        if std.text.eq_ignore_ascii_case(name, want) {
-            return .Some(line[colon.to_u64() + 1..line.len()].trim())
+// Pick the server's most preferred subprotocol that the client
+// offered (exact, case-sensitive token match), or None.
+pub fn ws_select_subprotocol(offered: Vec<str>, supported: Vec<str>) -> Option<str> {
+    for want in supported {
+        if !ws_valid_token(want) { continue }
+        for got in offered {
+            if got == want { return .Some(want.clone()) }
         }
     }
     .None
 }
+
+// 101 response for a validated upgrade, refusing a subprotocol the
+// client never offered.
+pub fn ws_handshake_response_selected(upgrade: WsUpgrade, subprotocol: str) -> Result<str, str> {
+    if !subprotocol.is_empty() {
+        let offered = false
+        for got in upgrade.subprotocols {
+            if got == subprotocol { offered = true }
+        }
+        if !offered {
+            return .Err("subprotocol was not offered by the client: ${subprotocol}")
+        }
+    }
+    ws_handshake_response(upgrade.key, subprotocol)
+}
+
+// ---------- Origin / Host validation (CSWSH defense) ----------
+
+// Split host[:port] (or [ipv6][:port]); returns (host, port) with
+// port 0 when absent, or ("", 0) when malformed. Host is lowercased;
+// IPv6 literals keep their brackets.
+fn ws_split_host_port(value: str) -> (str, u64) {
+    if value.is_empty() || value.len() > 255 { return ("", 0) }
+    let host = value.clone()
+    let port: u64 = 0
+    if value.starts_with("[") {
+        let close = rt_find_byte(value, 93)
+        if close <= 1 { return ("", 0) }
+        let inner = value[1..close.to_u64()]
+        let i: u64 = 0
+        loop {
+            if i >= inner.len() { break }
+            let b = inner.byte(i)
+            let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+                || (b >= 65 && b <= 70) || b == 58 || b == 46
+            if !ok { return ("", 0) }
+            i = i + 1
+        }
+        host = value[0..close.to_u64() + 1].clone()
+        let rest = value[close.to_u64() + 1..value.len()]
+        if !rest.is_empty() {
+            if !rest.starts_with(":") { return ("", 0) }
+            port = ws_parse_port(rest[1..rest.len()])
+            if port == 0 { return ("", 0) }
+        }
+    } else {
+        let colon = rt_find_byte(value, 58)
+        if colon >= 0 {
+            host = value[0..colon.to_u64()].clone()
+            let rest = value[colon.to_u64() + 1..value.len()]
+            if rt_find_byte(rest, 58) >= 0 { return ("", 0) }
+            port = ws_parse_port(rest)
+            if port == 0 { return ("", 0) }
+        }
+        if host.is_empty() { return ("", 0) }
+        for label in host.split(".") {
+            if label.is_empty() || label.len() > 63 { return ("", 0) }
+            if label.starts_with("-") || label.ends_with("-") {
+                return ("", 0)
+            }
+            let i: u64 = 0
+            loop {
+                if i >= label.len() { break }
+                let b = label.byte(i)
+                let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+                    || (b >= 48 && b <= 57) || b == 45
+                if !ok { return ("", 0) }
+                i = i + 1
+            }
+        }
+    }
+    (std.text.ascii_lower_str(host), port)
+}
+
+fn ws_parse_port(s: str) -> u64 {
+    if s.is_empty() || s.len() > 5 { return 0 }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b < 48 || b > 57 { return 0 }
+        v = v * 10 + (b - 48).to_u64()
+        i = i + 1
+    }
+    if v == 0 || v > 65535 { return 0 }
+    v
+}
+
+// Normalize an Origin value (scheme://host[:port]) for comparison:
+// scheme and host lowercased, default port stripped. "" when the
+// value is not a well-formed serialized origin — including "null",
+// origins with a path/query/fragment/userinfo, and non-http(s)/ws(s)
+// schemes. Browsers send exactly this shape; anything else is not a
+// browser origin we can allowlist.
+fn ws_normalize_origin(origin: str) -> str {
+    let sep = origin.find("://") ?? 0
+    // find fails on absence; distinguish via contains first.
+    if !origin.contains("://") { return "" }
+    let scheme = std.text.ascii_lower_str(origin[0..sep].clone())
+    if scheme != "http" && scheme != "https"
+        && scheme != "ws" && scheme != "wss" {
+        return ""
+    }
+    let rest = origin[sep + 3..origin.len()]
+    if rest.is_empty() || rest.contains("/") || rest.contains("?")
+        || rest.contains("#") || rest.contains("@") {
+        return ""
+    }
+    let parts = ws_split_host_port(rest.clone())
+    if parts.0.is_empty() { return "" }
+    let default_port: u64 = if scheme == "https" || scheme == "wss" { 443 } else { 80 }
+    if parts.1 == 0 || parts.1 == default_port {
+        "${scheme}://${parts.0}"
+    } else {
+        "${scheme}://${parts.0}:${parts.1}"
+    }
+}
+
+pub fn ws_valid_origin(origin: str) -> bool {
+    !ws_normalize_origin(origin).is_empty()
+}
+
+// Exact allowlist match after normalization: scheme, host and
+// (non-default) port must all match. Subdomains, other schemes and
+// other ports do not match; invalid origins and invalid allowlist
+// entries never match.
+pub fn ws_origin_allowed(origin: str, allowed_origins: Vec<str>) -> bool {
+    let normalized = ws_normalize_origin(origin)
+    if normalized.is_empty() { return false }
+    for allowed in allowed_origins {
+        if ws_normalize_origin(allowed) == normalized { return true }
+    }
+    false
+}
+
+pub fn ws_valid_host(host: str) -> bool {
+    !ws_split_host_port(host).0.is_empty()
+}
+
+// Host allowlist: entries are host or host:port. An entry without a
+// port matches that hostname on any port; an entry with a port must
+// match exactly. Comparison is case-insensitive.
+fn ws_host_allowed(host: str, allowed_hosts: Vec<str>) -> bool {
+    if allowed_hosts.is_empty() { return true }
+    let got = ws_split_host_port(host)
+    if got.0.is_empty() { return false }
+    for allowed in allowed_hosts {
+        let want = ws_split_host_port(allowed)
+        if want.0.is_empty() { continue }
+        if want.0 == got.0 && (want.1 == 0 || want.1 == got.1) {
+            return true
+        }
+    }
+    false
+}
+
+// A validated opening handshake. `origin` is "" only for a
+// non-browser client when no Origin allowlist is configured.
+pub struct WsUpgrade {
+    pub path: str
+    pub host: str
+    pub origin: str
+    pub key: str
+    pub subprotocols: Vec<str>
+}
+
+pub const WS_MAX_HEAD_BYTES: u64 = 16384
+pub const WS_MAX_HEADERS: u64 = 64
 
 fn ws_header_has_token(value: str, token: str) -> bool {
     for part in value.split(",") {
@@ -513,37 +701,179 @@ fn ws_header_has_token(value: str, token: str) -> bool {
     false
 }
 
-// Validate a client's opening handshake request head (request line plus
-// headers, CRLF or LF separated) and return its Sec-WebSocket-Key.
-// Requires a GET, Upgrade: websocket, Connection: Upgrade and
-// Sec-WebSocket-Version: 13.
-pub fn ws_check_upgrade_request(headers: str) -> Result<str, str> {
+// Validate a client's opening handshake request head (request line
+// plus headers, CRLF or LF separated) and return the parsed upgrade.
+//
+// Fail-closed, in order: head size and header-count caps, no control
+// characters, an exact `GET <path> HTTP/1.1` request line, well-formed
+// header lines (no obs-fold, token names), no duplicate critical
+// headers (Host, Origin, Upgrade, Connection, Sec-WebSocket-Key,
+// Sec-WebSocket-Version, Sec-WebSocket-Protocol), a required and
+// syntactically valid Host (allowlisted when allowed_hosts is
+// non-empty), Upgrade/Connection tokens, version 13, a well-formed
+// key, token subprotocols — and the Origin check that stops
+// Cross-Site WebSocket Hijacking when auth rides on cookies:
+//
+//   - allowed_origins non-empty (browser deployment): Origin is
+//     required and must exactly match the allowlist after
+//     normalization; absent, "null", malformed or unlisted origins
+//     are refused before any 101 is written.
+//   - allowed_origins empty (non-browser deployment): a request
+//     carrying an Origin header is refused, so a browser can never
+//     silently ride cookie auth into a hub that forgot to configure
+//     its allowlist.
+//
+// The caller still authenticates the request (cookie/Bearer from the
+// raw head) and only then connects the verified Principal.
+pub fn ws_check_upgrade_request(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<WsUpgrade, str> {
+    for allowed in allowed_origins {
+        if !ws_valid_origin(allowed) {
+            return .Err("invalid allowed origin: ${allowed}")
+        }
+    }
+    for allowed in allowed_hosts {
+        if !ws_valid_host(allowed) {
+            return .Err("invalid allowed host: ${allowed}")
+        }
+    }
+    if headers.len() > WS_MAX_HEAD_BYTES {
+        return .Err("handshake head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= headers.len() { break }
+        let b = headers.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return .Err("control character in handshake head")
+        }
+        i = i + 1
+    }
     let lines = headers.lines()
     if lines.is_empty() { return .Err("empty handshake request") }
-    if !lines[0].starts_with("GET ") {
+    let request = lines[0].split(" ")
+    if request.len() != 3 || request[0] != "GET" {
         return .Err("websocket handshake must be a GET")
     }
-    let upgrade = ws_header_value(headers, "upgrade")
-    if upgrade is .None { return .Err("missing Upgrade header") }
-    if !ws_header_has_token(upgrade ?? "", "websocket") {
+    if !request[1].starts_with("/") {
+        return .Err("invalid request path")
+    }
+    if request[2] != "HTTP/1.1" {
+        return .Err("websocket handshake requires HTTP/1.1")
+    }
+    let path = request[1].clone()
+    let seen = Vec.new<str>()
+    let host = ""
+    let origin = ""
+    let has_origin = false
+    let upgrade = ""
+    let connection = ""
+    let version = ""
+    let key = ""
+    let protocol = ""
+    let has_protocol = false
+    let count: u64 = 0
+    let ended = false
+    let li: u64 = 1
+    loop {
+        if li >= lines.len() { break }
+        let line = lines[li]
+        li = li + 1
+        if line.is_empty() {
+            ended = true
+            continue
+        }
+        if ended {
+            return .Err("trailing data after handshake head")
+        }
+        count = count + 1
+        if count > WS_MAX_HEADERS {
+            return .Err("too many handshake headers")
+        }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            return .Err("folded handshake header")
+        }
+        let colon = rt_find_byte(line, 58)
+        if colon <= 0 { return .Err("malformed handshake header") }
+        let name = std.text.ascii_lower_str(line[0..colon.to_u64()].clone())
+        if !ws_valid_token(name) {
+            return .Err("malformed handshake header name")
+        }
+        let value = line[colon.to_u64() + 1..line.len()].trim()
+        let critical = name == "host" || name == "origin"
+            || name == "upgrade" || name == "connection"
+            || name == "sec-websocket-key"
+            || name == "sec-websocket-version"
+            || name == "sec-websocket-protocol"
+        if critical {
+            if rt_contains_str(seen, name) {
+                return .Err("duplicate handshake header: ${name}")
+            }
+            seen.push(name.clone())
+        }
+        if name == "host" { host = value.clone() }
+        else if name == "origin" { origin = value.clone(); has_origin = true }
+        else if name == "upgrade" { upgrade = value.clone() }
+        else if name == "connection" { connection = value.clone() }
+        else if name == "sec-websocket-version" { version = value.clone() }
+        else if name == "sec-websocket-key" { key = value.clone() }
+        else if name == "sec-websocket-protocol" {
+            protocol = value.clone()
+            has_protocol = true
+        }
+    }
+    if host.is_empty() { return .Err("missing Host header") }
+    if !ws_valid_host(host) { return .Err("invalid Host header") }
+    if !ws_host_allowed(host, allowed_hosts) {
+        return .Err("Host not allowed: ${host}")
+    }
+    if upgrade.is_empty() { return .Err("missing Upgrade header") }
+    if !ws_header_has_token(upgrade, "websocket") {
         return .Err("Upgrade header does not name websocket")
     }
-    let connection = ws_header_value(headers, "connection")
-    if connection is .None { return .Err("missing Connection header") }
-    if !ws_header_has_token(connection ?? "", "upgrade") {
+    if connection.is_empty() { return .Err("missing Connection header") }
+    if !ws_header_has_token(connection, "upgrade") {
         return .Err("Connection header does not name Upgrade")
     }
-    let version = ws_header_value(headers, "sec-websocket-version")
-    if version is .None { return .Err("missing Sec-WebSocket-Version header") }
-    if (version ?? "") != "13" {
-        let v = version ?? ""
-        return .Err("unsupported Sec-WebSocket-Version: ${v}")
+    if version.is_empty() {
+        return .Err("missing Sec-WebSocket-Version header")
     }
-    let key = ws_header_value(headers, "sec-websocket-key")
-    if key is .None { return .Err("missing Sec-WebSocket-Key header") }
-    let value = key ?? ""
-    if !ws_valid_client_key(value) {
+    if version != "13" {
+        return .Err("unsupported Sec-WebSocket-Version: ${version}")
+    }
+    if key.is_empty() { return .Err("missing Sec-WebSocket-Key header") }
+    if !ws_valid_client_key(key) {
         return .Err("invalid Sec-WebSocket-Key")
     }
-    .Ok(value)
+    if has_origin {
+        if !ws_valid_origin(origin) {
+            return .Err("invalid Origin header")
+        }
+        if allowed_origins.is_empty() {
+            return .Err("Origin present but no origin allowlist configured")
+        }
+        if !ws_origin_allowed(origin, allowed_origins) {
+            return .Err("Origin not allowed: ${origin}")
+        }
+    } else if !allowed_origins.is_empty() {
+        return .Err("missing Origin header")
+    }
+    let subprotocols = Vec.new<str>()
+    if has_protocol {
+        for part in protocol.split(",") {
+            let token = part.trim()
+            if !ws_valid_token(token) {
+                return .Err("invalid subprotocol token: ${token}")
+            }
+            if !rt_contains_str(subprotocols, token) {
+                subprotocols.push(token.clone())
+            }
+        }
+    }
+    .Ok(WsUpgrade {
+        path: path,
+        host: host,
+        origin: origin,
+        key: key,
+        subprotocols: subprotocols,
+    })
 }

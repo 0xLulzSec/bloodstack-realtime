@@ -305,20 +305,124 @@ test "handshake accept key rfc vector" {
     assert ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "bad token") is .Err(_)
 }
 
+fn w_head(extra: str) -> str {
+    "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${extra}\r\n"
+}
+
 test "upgrade request validation" {
-    let good = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
-    let key = ws_check_upgrade_request(good)
-    assert key is .Ok(_)
-    if key is .Ok(v) { assert v == "dGhlIHNhbXBsZSBub25jZQ==" }
-    // Header names and tokens are case-insensitive.
-    let lower = "GET / HTTP/1.1\nupgrade: WebSocket\nconnection: upgrade\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\nsec-websocket-version: 13\n"
-    assert ws_check_upgrade_request(lower) is .Ok(_)
-    assert ws_check_upgrade_request("POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
-    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
-    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
-    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n") is .Err(_)
-    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
-    assert ws_check_upgrade_request("") is .Err(_)
+    let good = w_head("Origin: https://app.example.com\r\nSec-WebSocket-Protocol: chat, superchat\r\n")
+    let up = ws_check_upgrade_request(good, ["https://app.example.com"], ["example.com"])
+    assert up is .Ok(_)
+    if up is .Ok(v) {
+        assert v.key == "dGhlIHNhbXBsZSBub25jZQ=="
+        assert v.path == "/chat"
+        assert v.host == "example.com"
+        assert v.origin == "https://app.example.com"
+        assert v.subprotocols.len() == 2
+        assert v.subprotocols[0] == "chat"
+    }
+    // Header names and tokens are case-insensitive; a non-browser
+    // client without Origin is fine when no allowlist is configured.
+    let lower = "GET / HTTP/1.1\nupgrade: WebSocket\nconnection: upgrade\nhost: example.com\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\nsec-websocket-version: 13\n"
+    assert ws_check_upgrade_request(lower, Vec.new<str>(), Vec.new<str>()) is .Ok(_)
+    assert ws_check_upgrade_request("POST / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: example.com\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: example.com\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request("", Vec.new<str>(), Vec.new<str>()) is .Err(_)
+}
+
+test "upgrade origin allowlist stops cswsh" {
+    let allowed: Vec<str> = ["https://app.example.com"]
+    // Evil cross-site origin riding cookie auth: refused.
+    assert ws_check_upgrade_request(w_head("Origin: https://evil.example\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    // Subdomain, scheme downgrade and other port do not match.
+    assert ws_check_upgrade_request(w_head("Origin: https://sub.app.example.com\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Origin: http://app.example.com\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Origin: https://app.example.com:8443\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    // Absent Origin in a browser deployment: refused.
+    assert ws_check_upgrade_request(w_head(""), allowed, Vec.new<str>()) is .Err(_)
+    // Opaque "null" origin and origins with a path: refused.
+    assert ws_check_upgrade_request(w_head("Origin: null\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Origin: https://app.example.com/chat\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Origin: https://user@app.example.com\r\n"), allowed, Vec.new<str>()) is .Err(_)
+    // Default port and case normalize to the allowlist entry.
+    assert ws_check_upgrade_request(w_head("Origin: HTTPS://App.Example.COM:443\r\n"), allowed, Vec.new<str>()) is .Ok(_)
+    // Origin present but no allowlist configured: fail closed, so a
+    // browser cannot ride cookie auth into an unconfigured hub.
+    assert ws_check_upgrade_request(w_head("Origin: https://app.example.com\r\n"), Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    // A malformed allowlist entry is a config error, not a pass.
+    assert ws_check_upgrade_request(w_head("Origin: https://app.example.com\r\n"), ["app.example.com"], Vec.new<str>()) is .Err(_)
+    assert ws_origin_allowed("https://app.example.com", allowed)
+    assert !ws_origin_allowed("null", allowed)
+    assert !ws_valid_origin("https://app.example.com/")
+    assert ws_valid_origin("http://localhost:3000")
+    assert ws_origin_allowed("http://[::1]:3000", ["http://[::1]:3000"])
+    assert !ws_valid_origin("http://[::1")
+}
+
+test "upgrade parser fails closed" {
+    let none = Vec.new<str>()
+    // Request line: version required, HTTP/1.1 only, no extra tokens.
+    assert ws_check_upgrade_request("GET /chat\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    assert ws_check_upgrade_request("GET /chat HTTP/1.0\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    assert ws_check_upgrade_request("GET /chat HTTP/1.1 extra\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    assert ws_check_upgrade_request("GET chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    // Duplicate critical headers: smuggling ambiguity, refused.
+    assert ws_check_upgrade_request(w_head("Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"), none, none) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Host: other.example\r\n"), none, none) is .Err(_)
+    assert ws_check_upgrade_request(w_head("Origin: https://a.example\r\nOrigin: https://b.example\r\n"), ["https://a.example"], none) is .Err(_)
+    // Host required, syntactically valid, allowlisted when configured.
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nHost: ex ample.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", none, none) is .Err(_)
+    assert ws_check_upgrade_request(w_head(""), none, ["other.example"]) is .Err(_)
+    assert ws_check_upgrade_request(w_head(""), none, ["example.com:8443"]) is .Err(_)
+    assert ws_check_upgrade_request(w_head(""), none, ["EXAMPLE.com"]) is .Ok(_)
+    // Obs-fold, colon-less and control-char headers.
+    assert ws_check_upgrade_request(w_head(" folded\r\n"), none, none) is .Err(_)
+    assert ws_check_upgrade_request(w_head("nonsense\r\n"), none, none) is .Err(_)
+    assert ws_check_upgrade_request(w_head("X-Test: a\x01b\r\n"), none, none) is .Err(_)
+    // Header count and head size caps.
+    let many = ""
+    let i: u64 = 0
+    loop {
+        if i >= 70 { break }
+        many.push("X-H${i}: v\r\n")
+        i = i + 1
+    }
+    assert ws_check_upgrade_request(w_head(many), none, none) is .Err(_)
+    let big = w_head("X-Big: ${t_repeat("x", 17000)}\r\n")
+    assert ws_check_upgrade_request(big, none, none) is .Err(_)
+    // Trailing data after the head.
+    assert ws_check_upgrade_request("${w_head("")}GET / HTTP/1.1\r\n", none, none) is .Err(_)
+}
+
+test "subprotocol selection only from offered tokens" {
+    let up_r = ws_check_upgrade_request(
+        w_head("Sec-WebSocket-Protocol: chat.v1, superchat\r\n"),
+        Vec.new<str>(), Vec.new<str>(),
+    )
+    assert up_r is .Ok(_)
+    if up_r is .Ok(up) {
+        let picked = ws_select_subprotocol(up.subprotocols, ["other", "superchat", "chat.v1"])
+        assert picked is .Some(_)
+        if picked is .Some(v) { assert v == "superchat" }
+        assert ws_select_subprotocol(up.subprotocols, ["other"]) is .None
+        assert ws_handshake_response_selected(up, "superchat") is .Ok(_)
+        assert ws_handshake_response_selected(up, "") is .Ok(_)
+        // Never select a protocol the client did not offer.
+        assert ws_handshake_response_selected(up, "admin") is .Err(_)
+    }
+    // ':' is not a token character; tchar punctuation is.
+    assert ws_check_upgrade_request(w_head("Sec-WebSocket-Protocol: bad:token\r\n"), Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    assert ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "bad:token") is .Err(_)
+    assert ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "chat.v1+beta") is .Ok(_)
+    assert ws_valid_token("chat")
+    assert !ws_valid_token("")
+    assert !ws_valid_token("a b")
+    // Unknown mask mode fails closed instead of reading as ANY.
+    assert ws_decode_frame(ws_encode_text("hi"), 0, 99).status == "error"
 }
 
 test "frame text validation" {

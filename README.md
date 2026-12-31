@@ -1,9 +1,10 @@
 # bloodstack-realtime
 
 A realtime rooms / presence / pub-sub core with heartbeat, bounded
-per-connection outboxes and four backpressure policies, plus an
-RFC 6455 WebSocket frame codec — in **pure Blood Lang**, with no FFI
-and no dependencies.
+per-connection outboxes and four backpressure policies, default-deny
+principal/scope authorization, plus an RFC 6455 WebSocket frame codec
+with a fail-closed, Origin-allowlisted opening handshake — in **pure
+Blood Lang**, with no FFI and no dependencies.
 
 The core is **transport-agnostic**: the `Hub` owns connection, room,
 presence and subscription state and a bounded outbound queue per
@@ -33,11 +34,24 @@ namespace app
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     let hub = bloodstack_realtime.Hub.new()
     let now: u64 = 100000
-    let ana = hub.connect("ana", now).ok() ?? 0
-    let budi = hub.connect("budi", now).ok() ?? 0
+    // Principals are the verified result of your auth layer (token /
+    // session check) — never a client-supplied user string. Scopes
+    // are default-deny: no scope, no access.
+    let ana = hub.connect(
+        bloodstack_realtime.principal_with_scopes(
+            bloodstack_realtime.principal("ana", "sess-ana"),
+            ["join:chat:42", "publish:chat.#"],
+        ), now,
+    ).ok() ?? 0
+    let budi = hub.connect(
+        bloodstack_realtime.principal_with_scopes(
+            bloodstack_realtime.principal("budi", "sess-budi"),
+            ["join:chat:42", "subscribe:chat.#"],
+        ), now,
+    ).ok() ?? 0
     let _ = hub.join(ana, "chat:42", now)
     let _ = hub.join(budi, "chat:42", now)
-    let _ = hub.subscribe(budi, "chat.#")
+    let _ = hub.subscribe(budi, "chat.#", now)
 
     // Chat pattern: everyone in the room except the sender.
     let sent = hub.broadcast_room_except(
@@ -66,7 +80,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
 
 ## Concepts
 
-- **Connection** — one transport attachment for a user. A user may hold
+- **Principal** — a verified identity from the caller's auth layer:
+  user, tenant, session id (for revocation), credential expiry, and
+  authorization **scopes** (`join:<room>`, `subscribe:<pattern>`,
+  `publish:<pattern>`, `send:<user>`, `broadcast:*`). The hub checks
+  expiry, revocation and scopes on every client-originated operation
+  with default-deny, and stamps `from_connection` / `from_user` /
+  `ts_ms` itself, so a forged sender in a client envelope never
+  reaches a recipient.
+- **Connection** — one transport attachment for a principal. A user may hold
   several connections (phone, laptop); presence and `send_to_user`
   aggregate across them. Connection ids are hub-assigned and monotonic.
 - **Room** — a named member set (`chat:42`, `lobby`) with an optional
@@ -126,7 +148,9 @@ gives the expiry instant for scheduling the next sweep.
 | Call | Meaning |
 |---|---|
 | `Hub.new()` / `Hub.with_config(cfg)` | Hub with defaults, or with a `Config` (zero selects the default except `max_connections` / `max_rooms` / `default_room_capacity`, where zero is unlimited; timeout is raised to at least the interval). `hub.config()` returns the effective config. |
-| `hub.connect(user, now_ms) -> Result<u64, str>` | Register a connection; returns its id. Refuses invalid user ids and connections past `max_connections`. |
+| `hub.connect(principal, now_ms) -> Result<u64, str>` | Register a connection for a verified `Principal` (build with `principal(user, session_id)`, `principal_in_tenant`, `principal_with_scopes`, `principal_grant`, `principal_expiring`); returns its id. Refuses invalid/expired principals, revoked sessions, malformed scopes and connections past `max_connections`. There is no connect-by-user-string. |
+| `hub.revoke_session(session_id, now_ms) -> u64` / `hub.is_revoked(session_id)` | Revoke a token/session: live connections using it are cut and reconnecting with it is refused. Returns connections cut. |
+| `hub.disconnect_user(user, now_ms, reason) -> u64` | Cut every device of a user without revoking sessions. |
 | `hub.disconnect(id, now_ms, reason) -> bool` | Forget a connection: an open one leaves its rooms and emits `room_left` + `disconnected`; a hub-closed slow consumer is simply forgotten. |
 | `hub.connection(id)` / `hub.connections()` / `hub.all_connections()` | Snapshots (`Connection`): user, status, timestamps, rooms, subscriptions, outbox depth/bytes, closed flag and reason. `connections()` is open only. |
 | `hub.is_connected(id)` / `hub.connection_count()` / `hub.user_connections(user)` | Liveness and multi-device lookup. |
@@ -139,7 +163,7 @@ gives the expiry instant for scheduling the next sweep.
 |---|---|
 | `hub.create_room(name, capacity, now_ms)` | Create explicitly (capacity 0 = config default); `Ok(false)` if it exists. |
 | `hub.close_room(name, now_ms) -> bool` | Evict every member and remove the room. |
-| `hub.join(id, room, now_ms)` | Join, auto-creating the room; `Ok(false)` if already a member, `Err` when full. |
+| `hub.join(id, room, now_ms)` | Join, auto-creating the room; requires a `join:` scope covering the room (checked before the room is created). `Ok(false)` if already a member, `Err` when unauthorized, expired/revoked, or full. |
 | `hub.leave(id, room, now_ms)` / `hub.leave_all(id, now_ms)` | Leave one room / every room. |
 | `hub.room(name)` / `hub.rooms()` / `hub.room_count()` | Room snapshots with capacity, creation time and members. |
 | `hub.room_members(name)` / `hub.room_member_count(name)` / `hub.connection_rooms(id)` / `hub.is_member(id, room)` | Membership inspection. |
@@ -155,7 +179,7 @@ separator — see `valid_name`.
 
 | Call | Meaning |
 |---|---|
-| `hub.subscribe(id, pattern)` / `hub.unsubscribe(id, pattern)` | Manage a connection's patterns (bounded by `max_subscriptions_per_connection`; duplicates are `Ok(false)`). |
+| `hub.subscribe(id, pattern, now_ms)` / `hub.unsubscribe(id, pattern)` | Manage a connection's patterns (bounded by `max_subscriptions_per_connection`; duplicates are `Ok(false)`). Subscribing requires a `subscribe:` scope whose pattern **covers** the requested one — a `chat.*.messages` grant cannot subscribe to `chat.#` or `#` and widen its view. `pattern_covers(grant, requested)` and `principal_can_join/subscribe/publish/send/broadcast` expose the same checks. |
 | `hub.subscriptions(id)` | A connection's patterns. |
 | `hub.subscribers(topic)` / `hub.subscriber_count(topic)` | Open connections matching a topic, each listed once however many patterns match. |
 | `valid_topic(topic)` / `valid_pattern(pattern)` / `topic_matches(pattern, topic)` | Topic grammar and matching: `*` is one segment, trailing `#` is zero or more. |
@@ -167,14 +191,26 @@ cap), stamps a monotonic envelope id, fills `ts_ms` from the send time
 when zero, enqueues into each target's outbox under the backpressure
 policy, and returns the accounted `Delivery`.
 
+Client-originated sends are authorized and sender-stamped by the hub:
+`publish_from` (needs a `publish:` scope matching the topic),
+`broadcast_room_except` with a real sender id (sender must be a room
+member), `broadcast_except` with a real sender id (needs
+`broadcast:*`), and `send_to_from` (needs a `send:` scope covering
+the target user) all overwrite `from_connection` / `from_user` /
+`ts_ms` from the verified principal, whatever the client sent. The
+remaining paths (`send_to`, `send_to_user`, `broadcast`,
+`broadcast_room`, `publish`) are **trusted server operations** —
+never forward a raw client envelope through them.
+
 | Call | Targets |
 |---|---|
-| `hub.send_to(id, env, now_ms)` | One connection. |
+| `hub.send_to(id, env, now_ms)` | One connection (trusted server send). |
+| `hub.send_to_from(sender_id, target_id, env, now_ms)` | Client DM: `send:` scope checked, sender stamped. |
 | `hub.send_to_user(user, env, now_ms)` | Every open connection of the user. |
-| `hub.broadcast(env, now_ms)` / `hub.broadcast_except(exclude_id, env, now_ms)` | Every open connection, optionally except one. |
-| `hub.broadcast_room(room, env, now_ms)` / `hub.broadcast_room_except(room, exclude_id, env, now_ms)` | Room members; the envelope's room is set to the target. The except form is the chat pattern. |
-| `hub.publish(topic, env, now_ms)` | Every subscriber matching the topic; the envelope's topic is set to the publish topic. |
-| `hub.publish_from(id, topic, env, now_ms)` | Publish on behalf of a connection: `from_connection` / `from_user` are filled and the sender's activity clock refreshes. A subscribed sender also receives it. |
+| `hub.broadcast(env, now_ms)` / `hub.broadcast_except(exclude_id, env, now_ms)` | Every open connection, optionally except one. A non-zero `exclude_id` is a client broadcast: `broadcast:*` scope required, sender stamped. |
+| `hub.broadcast_room(room, env, now_ms)` / `hub.broadcast_room_except(room, exclude_id, env, now_ms)` | Room members; the envelope's room is set to the target. The except form is the chat pattern and requires the sender to be a member, with sender stamped. |
+| `hub.publish(topic, env, now_ms)` | Every subscriber matching the topic (trusted server publish); the envelope's topic is set to the publish topic. |
+| `hub.publish_from(id, topic, env, now_ms)` | Client publish: `publish:` scope checked against the topic, sender/timestamp stamped, activity clock refreshed. A subscribed sender also receives it. |
 
 ### Outbox, heartbeat, stats
 
@@ -183,7 +219,7 @@ policy, and returns the accounted `Delivery`.
 | `hub.drain(id, max)` / `hub.peek(id, max)` | Take (or inspect) up to `max` queued envelopes FIFO, 0 = all. |
 | `hub.outbox_len(id)` / `hub.outbox_bytes(id)` / `hub.clear_outbox(id)` | Outbox depth, encoded bytes, discard. |
 | `hub.due_pings(now_ms)` / `hub.mark_ping_sent(id, now_ms)` | Heartbeat scheduling. |
-| `hub.heartbeat_deadline(id)` / `hub.sweep(now_ms) -> Vec<u64>` | Expiry instant; expire silent connections and return their ids. |
+| `hub.heartbeat_deadline(id)` / `hub.sweep(now_ms) -> Vec<u64>` | Expiry instant; expire silent connections — and principal-expired or revoked ones regardless of heartbeat — and return their ids. |
 | `hub.stats() -> HubStats` | Connection/room counts and lifetime sends, queued, dropped, coalesced, disconnected and expired totals. |
 
 ### Envelope codec
@@ -263,22 +299,42 @@ text messages.
 
 | Call | Meaning |
 |---|---|
-| `ws_check_upgrade_request(headers) -> Result<str, str>` | Validate a client's request head — GET, `Upgrade: websocket`, `Connection: Upgrade`, `Sec-WebSocket-Version: 13`, a well-formed key; header names and tokens are case-insensitive — and return the `Sec-WebSocket-Key`. |
+| `ws_check_upgrade_request(headers, allowed_origins, allowed_hosts) -> Result<WsUpgrade, str>` | Validate a client's request head fail-closed and return the parsed `WsUpgrade` (path, host, origin, key, offered subprotocols): 16 KiB / 64-header caps, no control characters, exact `GET <path> HTTP/1.1`, no obs-fold or duplicate critical headers, required valid `Host` (allowlisted when `allowed_hosts` is non-empty), `Upgrade: websocket`, `Connection: Upgrade`, version 13, a well-formed key, token subprotocols — and the Origin check below. |
+| `ws_origin_allowed(origin, allowed)` / `ws_valid_origin(origin)` / `ws_valid_host(host)` | Exact Origin allowlist matching after normalization (lowercased scheme/host, default port stripped); subdomains, other schemes/ports, `null` and path-bearing origins never match. |
 | `ws_accept_key(client_key)` | `base64(SHA-1(key + GUID))`; the RFC 6455 example key `dGhlIHNhbXBsZSBub25jZQ==` yields `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`. |
 | `ws_valid_client_key(key)` | Base64 for exactly 16 bytes. |
-| `ws_handshake_response(client_key, subprotocol)` | The `101 Switching Protocols` response head, with a `Sec-WebSocket-Protocol` header when a subprotocol token is given. |
+| `ws_select_subprotocol(offered, supported)` | The server's most preferred subprotocol the client actually offered, or `None`. |
+| `ws_handshake_response_selected(upgrade, subprotocol)` | The `101` response head, refusing a subprotocol the client never offered. |
+| `ws_handshake_response(client_key, subprotocol)` | The `101 Switching Protocols` response head; the subprotocol must be an RFC 7230 token (`:` and separators refused). |
+
+**Origin policy (CSWSH defense).** When auth rides on cookies, a
+malicious site can otherwise open a WebSocket as the victim.
+`ws_check_upgrade_request` therefore takes an Origin allowlist:
+non-empty (browser deployment) means `Origin` is required and must
+exactly match an entry (`https://app.example.com`); empty
+(non-browser deployment) means a request carrying an `Origin` header
+is refused, so a browser can never silently ride cookie auth into a
+hub that forgot to configure its allowlist. Refusals happen before
+any `101` is written; the caller then authenticates the request and
+connects the verified `Principal`.
 
 ## Putting it together
 
 A WebSocket server loop around the hub looks like this: validate the
-upgrade with `ws_check_upgrade_request`, answer with
-`ws_handshake_response`, `hub.connect` the authenticated user, then
-per socket buffer bytes and loop `ws_decode_client_frame`, feeding
-frames to a `WsReassembler`; complete text messages go through
-`decode_envelope` into `hub.join` / `hub.subscribe` /
-`hub.broadcast_room_except` / `hub.publish_from` as the application
-decides, ping frames get `ws_pong_for`, and any inbound frame calls
-`hub.touch`. On a timer, send `ws_encode_ping` to `hub.due_pings`,
+upgrade with `ws_check_upgrade_request(head, ["https://app.example.com"], ["api.example.com"])`
+(Origin allowlist first, before any `101`), authenticate the request
+(cookie/Bearer from the raw head) in your auth layer, answer with
+`ws_handshake_response_selected`, and `hub.connect` the resulting
+verified `Principal` with tenant-scoped scopes and the credential's
+expiry. Then per socket buffer bytes and loop
+`ws_decode_client_frame`, feeding frames to a `WsReassembler`;
+complete text messages go through `decode_envelope` into the
+authorized client paths only — `hub.join` / `hub.subscribe` /
+`hub.broadcast_room_except` / `hub.publish_from` / `hub.send_to_from`
+— which check scopes/membership and stamp the sender, so a forged
+`from_user` in the client envelope is overwritten. Ping frames get
+`ws_pong_for`, and any inbound frame calls `hub.touch`. On logout or
+token compromise call `hub.revoke_session`. On a timer, send `ws_encode_ping` to `hub.due_pings`,
 close the transports `hub.sweep` expires, and after every send drain
 each touched outbox with `ws_encode_text(encode_envelope(env))`,
 closing any connection a `Delivery` lists in `disconnected`. Presence
@@ -287,7 +343,7 @@ events from `hub.drain_events` broadcast to the affected rooms.
 ## Example
 
 ```bash
-blood run
+cd examples && blood run
 ```
 
 Two users join a room, one subscribes to a topic, a room broadcast and
@@ -300,7 +356,7 @@ room delivery targeted=1 queued=1 dropped=0
 topic delivery targeted=1 queued=1
 presence in chat:42 = 2 users
 budi outbox drained=2
-ws frame status=ok consumed=137 of 137 bytes
+ws frame status=ok consumed=140 of 140 bytes
 round-trip event=chat.message room=chat:42 payload=halo semua
 accept=s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 expired=1 remaining=1 presence=1
@@ -311,11 +367,13 @@ stats sends=2 queued=2 dropped=0 expired=1
 
 ```bash
 blood check
-blood test    # 36 tests
-blood run     # example above
+blood test    # 47 tests
+cd examples && blood run     # example above
 ```
 
-The core tests cover connection ids and limits, room
+The core tests cover principal/scope authorization (default-deny,
+tenant isolation, subscribe-cannot-widen, forged-sender stamping,
+expiry and session revocation), connection ids and limits, room
 create/join/leave/capacity/close, presence aggregation across devices
 and status ranking, broadcast and room fan-out with sender exclusion,
 multi-device user delivery, the topic-pattern matching table,
@@ -328,7 +386,9 @@ unmasked "Hello" frames and accept-key vector byte for byte, all
 length tiers, incomplete-frame handling, streaming remainders, mask
 modes, fail-closed protocol violations, ping/pong/close handling and
 close-code validity, fragmentation reassembly with interleaved control
-frames and UTF-8 straddling fragments, and upgrade-request validation.
+frames and UTF-8 straddling fragments, and upgrade-request validation
+including the Origin allowlist (CSWSH), duplicate-header, request-line,
+Host, size-cap and subprotocol-offer refusals.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
 

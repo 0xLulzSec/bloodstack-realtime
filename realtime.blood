@@ -19,6 +19,19 @@ namespace bloodstack_realtime
 // coalesce onto a queued envelope with the same event/room/topic/sender,
 // or disconnect the slow consumer. Every outcome is counted in the
 // returned Delivery, so loss is never silent.
+//
+// Authentication and authorization: a connection is opened with a
+// Principal — the verified result of the caller's auth layer (token or
+// session check), never a bare client-supplied user string. The hub
+// enforces the principal's expiry, session revocation, and scopes on
+// every client-originated operation (join, subscribe, publish_from,
+// broadcast_room_except, broadcast_except, send_to_from) with
+// default-deny: no scope, no access. Client-originated envelopes have
+// from_connection/from_user/ts_ms stamped by the hub, so a forged
+// sender in a decoded client envelope never reaches a recipient. The
+// remaining send paths (send_to, send_to_user, broadcast,
+// broadcast_room, publish) are trusted server operations: never
+// forward a raw client envelope through them.
 
 // ---------- public value types ----------
 
@@ -70,6 +83,208 @@ pub fn parse_status(s: str) -> Result<PresenceStatus, str> {
     if s == "busy" { return .Ok(.Busy) }
     if s == "offline" { return .Ok(.Offline) }
     .Err("unknown presence status: ${s}")
+}
+
+// ---------- principal & authorization scopes ----------
+
+// A verified identity, produced by the caller's auth layer after it
+// checks a token/session — the hub never sees credentials and never
+// trusts a client-supplied user string. `session_id` is the token id /
+// session id used for revocation; `expires_at_ms` is the credential
+// expiry (0 = no expiry; auth layers should always set one). Access is
+// granted only through `scopes`, default-deny:
+//
+//   join:<room>            join one room (join:chat:* = prefix wildcard,
+//                          join:* = any room)
+//   subscribe:<pattern>    subscribe to patterns the grant covers
+//                          (subscribe:chat.# covers chat.*.messages;
+//                          subscribe:# covers everything)
+//   publish:<pattern>      publish_from to topics matching the pattern
+//   send:<user>            send_to_from to that user (send:* = anyone)
+//   broadcast:*            broadcast_except to every connection
+//
+// Mint tenant-scoped grants in the auth layer (e.g. join:acme:*,
+// publish:acme.#) so one tenant's principal cannot reach another's
+// rooms or topics. An unknown or malformed scope is refused at
+// connect time, so a typo fails closed instead of silently granting
+// or denying.
+pub struct Principal {
+    pub user: str
+    pub tenant: str
+    pub session_id: str
+    pub scopes: Vec<str>
+    pub expires_at_ms: u64
+}
+
+pub fn principal(user: str, session_id: str) -> Principal {
+    Principal {
+        user: user.clone(),
+        tenant: "",
+        session_id: session_id.clone(),
+        scopes: Vec.new<str>(),
+        expires_at_ms: 0,
+    }
+}
+
+pub fn principal_in_tenant(p: Principal, tenant: str) -> Principal {
+    let out = p.clone()
+    out.tenant = tenant.clone()
+    out
+}
+
+pub fn principal_with_scopes(p: Principal, scopes: Vec<str>) -> Principal {
+    let out = p.clone()
+    out.scopes = scopes.clone()
+    out
+}
+
+pub fn principal_grant(p: Principal, scope: str) -> Principal {
+    let out = p.clone()
+    out.scopes.push(scope.clone())
+    out
+}
+
+pub fn principal_expiring(p: Principal, expires_at_ms: u64) -> Principal {
+    let out = p.clone()
+    out.expires_at_ms = expires_at_ms
+    out
+}
+
+// Index of the first occurrence of byte `b`, or -1.
+fn rt_find_byte(s: str, b: u8) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) == b { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+// Split "kind:value" at the first colon (room names contain colons).
+// Returns ("", scope) when there is no colon.
+fn rt_scope_parts(scope: str) -> (str, str) {
+    let colon = rt_find_byte(scope, 58)
+    if colon <= 0 { return ("", scope.clone()) }
+    (scope[0..colon.to_u64()].clone(), scope[colon.to_u64() + 1..scope.len()].clone())
+}
+
+pub fn valid_scope(scope: str) -> bool {
+    if scope.is_empty() || scope.len() > 300 { return false }
+    let parts = rt_scope_parts(scope)
+    let kind = parts.0
+    let value = parts.1
+    if value.is_empty() { return false }
+    if kind == "join" {
+        if value == "*" { return true }
+        if value.ends_with(":*") {
+            return valid_name(value[0..value.len() - 2])
+        }
+        return valid_name(value)
+    }
+    if kind == "subscribe" || kind == "publish" {
+        return valid_pattern(value)
+    }
+    if kind == "send" {
+        return value == "*" || rt_valid_user(value)
+    }
+    if kind == "broadcast" {
+        return value == "*"
+    }
+    false
+}
+
+// Does grant pattern `grant` cover every topic pattern `requested`
+// matches? Segment-wise: `#` covers the rest (including nothing), `*`
+// covers exactly one segment, a literal covers only itself. A
+// requested `#` is covered only by a grant `#` at the same position.
+pub fn pattern_covers(grant: str, requested: str) -> bool {
+    if !valid_pattern(grant) || !valid_pattern(requested) { return false }
+    let g = grant.split(".")
+    let r = requested.split(".")
+    let i: u64 = 0
+    loop {
+        if i >= g.len() { return i >= r.len() }
+        if g[i] == "#" { return true }
+        if i >= r.len() { return false }
+        if r[i] == "#" { return false }
+        if g[i] != "*" && g[i] != r[i] { return false }
+        i = i + 1
+    }
+}
+
+fn rt_scopes_allow(scopes: Vec<str>, kind: str, check: str) -> bool {
+    for scope in scopes {
+        let parts = rt_scope_parts(scope)
+        if parts.0 != kind { continue }
+        let value = parts.1
+        if kind == "join" {
+            if value == "*" || value == check { return true }
+            if value.ends_with(":*") {
+                let prefix = value[0..value.len() - 1]
+                if check.len() > prefix.len() && check.starts_with(prefix) {
+                    return true
+                }
+            }
+        } else if kind == "subscribe" {
+            if pattern_covers(value, check) { return true }
+        } else if kind == "publish" {
+            if topic_matches(value, check) { return true }
+        } else if kind == "send" {
+            if value == "*" || value == check { return true }
+        } else if kind == "broadcast" {
+            if value == "*" { return true }
+        }
+    }
+    false
+}
+
+// Authorization predicates over a principal's scopes, for callers that
+// want to pre-check (the hub re-checks on every operation regardless).
+pub fn principal_can_join(p: Principal, room: str) -> bool {
+    rt_scopes_allow(p.scopes, "join", room)
+}
+
+pub fn principal_can_subscribe(p: Principal, pattern: str) -> bool {
+    rt_scopes_allow(p.scopes, "subscribe", pattern)
+}
+
+pub fn principal_can_publish(p: Principal, topic: str) -> bool {
+    rt_scopes_allow(p.scopes, "publish", topic)
+}
+
+pub fn principal_can_send(p: Principal, user: str) -> bool {
+    rt_scopes_allow(p.scopes, "send", user)
+}
+
+pub fn principal_can_broadcast(p: Principal) -> bool {
+    rt_scopes_allow(p.scopes, "broadcast", "")
+}
+
+fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
+    if !rt_valid_user(p.user) { return .Err("invalid user id") }
+    if !p.tenant.is_empty() && !valid_name(p.tenant) {
+        return .Err("invalid tenant: ${p.tenant}")
+    }
+    if p.session_id.is_empty() || p.session_id.len() > 128 {
+        return .Err("principal requires a session id")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= p.session_id.len() { break }
+        if p.session_id.byte(i) < 32 {
+            return .Err("invalid session id")
+        }
+        i = i + 1
+    }
+    if p.scopes.len() > 64 { return .Err("too many scopes") }
+    for scope in p.scopes {
+        if !valid_scope(scope) { return .Err("invalid scope: ${scope}") }
+    }
+    if p.expires_at_ms > 0 && now_ms >= p.expires_at_ms {
+        return .Err("principal expired")
+    }
+    .Ok(true)
 }
 
 // Hub limits and timing. A zero max_connections, max_rooms or
@@ -169,6 +384,10 @@ pub struct Delivery {
 pub struct Connection {
     pub id: u64
     pub user: str
+    pub tenant: str
+    pub session_id: str
+    pub scopes: Vec<str>
+    pub expires_at_ms: u64
     pub status: PresenceStatus
     pub connected_at_ms: u64
     pub last_seen_ms: u64
@@ -226,6 +445,10 @@ pub struct HubStats {
 struct ConnState {
     id: u64
     user: str
+    tenant: str
+    session_id: str
+    scopes: Vec<str>
+    expires_at_ms: u64
     status: PresenceStatus
     connected_at_ms: u64
     last_seen_ms: u64
@@ -250,6 +473,7 @@ pub struct Hub {
     conns: Vec<ConnState>
     room_list: Vec<RoomState>
     events: Vec<PresenceEvent>
+    revoked_sessions: Vec<str>
     next_connection_id: u64
     next_envelope_id: u64
     sends: u64
@@ -656,6 +880,7 @@ pub fn Hub.with_config(cfg: Config) -> Hub {
         conns: Vec.new<ConnState>(),
         room_list: Vec.new<RoomState>(),
         events: Vec.new<PresenceEvent>(),
+        revoked_sessions: Vec.new<str>(),
         next_connection_id: 1,
         next_envelope_id: 1,
         sends: 0,
@@ -734,8 +959,16 @@ priv fn Hub.strip_rooms(mut h: Hub, id: u64, now_ms: u64) {
 
 // ---------- connections & presence ----------
 
-pub fn Hub.connect(mut h: Hub, user: str, now_ms: u64) -> Result<u64, str> {
-    if !rt_valid_user(user) { return .Err("invalid user id") }
+// Open a connection for a verified principal. Refuses an invalid or
+// expired principal, a revoked session, and connections past
+// max_connections. There is deliberately no connect-by-user-string:
+// identity comes from the caller's auth layer, not the client.
+pub fn Hub.connect(mut h: Hub, p: Principal, now_ms: u64) -> Result<u64, str> {
+    let v = rt_validate_principal(p, now_ms)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    if h.is_revoked(p.session_id) {
+        return .Err("session revoked")
+    }
     if h.cfg.max_connections > 0 && h.open_count() >= h.cfg.max_connections {
         return .Err("connection limit reached")
     }
@@ -743,7 +976,11 @@ pub fn Hub.connect(mut h: Hub, user: str, now_ms: u64) -> Result<u64, str> {
     h.next_connection_id = id + 1
     h.conns.push(ConnState {
         id: id,
-        user: user.clone(),
+        user: p.user.clone(),
+        tenant: p.tenant.clone(),
+        session_id: p.session_id.clone(),
+        scopes: p.scopes.clone(),
+        expires_at_ms: p.expires_at_ms,
         status: .Online,
         connected_at_ms: now_ms,
         last_seen_ms: now_ms,
@@ -755,8 +992,60 @@ pub fn Hub.connect(mut h: Hub, user: str, now_ms: u64) -> Result<u64, str> {
         closed: false,
         close_reason: "",
     })
-    h.emit("connected", id, user, "", "online", now_ms)
+    h.emit("connected", id, p.user, "", "online", now_ms)
     .Ok(id)
+}
+
+pub fn Hub.is_revoked(h: Hub, session_id: str) -> bool {
+    rt_contains_str(h.revoked_sessions, session_id)
+}
+
+// Revoke a session (token/session id): every live connection using it
+// is disconnected, and reconnecting with the same session id is
+// refused for the hub's lifetime. Returns how many connections were
+// cut. Call this from the auth layer on logout, password change, or
+// token compromise; a fresh login mints a new session id.
+pub fn Hub.revoke_session(mut h: Hub, session_id: str, now_ms: u64) -> u64 {
+    if !h.is_revoked(session_id) {
+        h.revoked_sessions.push(session_id.clone())
+    }
+    let targets = Vec.new<u64>()
+    for c in h.conns {
+        if c.session_id == session_id { targets.push(c.id) }
+    }
+    let cut: u64 = 0
+    for id in targets {
+        if h.disconnect(id, now_ms, "revoked") { cut = cut + 1 }
+    }
+    cut
+}
+
+// Disconnect every connection of a user (all devices) without
+// revoking their sessions. Returns how many were cut.
+pub fn Hub.disconnect_user(mut h: Hub, user: str, now_ms: u64, reason: str) -> u64 {
+    let targets = h.user_connections(user)
+    let cut: u64 = 0
+    for id in targets {
+        if h.disconnect(id, now_ms, reason) { cut = cut + 1 }
+    }
+    cut
+}
+
+// Guard for client-originated operations: the connection must exist,
+// be open, hold an unexpired principal, and not use a revoked
+// session. Returns the connection's index.
+priv fn Hub.live_conn(h: Hub, id: u64, now_ms: u64) -> Result<u64, str> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return .Err("unknown connection: ${id}") }
+    let c = h.conns[idx.to_u64()]
+    if c.closed { return .Err("connection is closed: ${id}") }
+    if c.expires_at_ms > 0 && now_ms >= c.expires_at_ms {
+        return .Err("principal expired")
+    }
+    if h.is_revoked(c.session_id) {
+        return .Err("session revoked")
+    }
+    .Ok(idx.to_u64())
 }
 
 // Forget a connection. An open connection leaves its rooms and emits
@@ -782,6 +1071,10 @@ fn rt_snapshot(c: ConnState) -> Connection {
     Connection {
         id: c.id,
         user: c.user.clone(),
+        tenant: c.tenant.clone(),
+        session_id: c.session_id.clone(),
+        scopes: c.scopes.clone(),
+        expires_at_ms: c.expires_at_ms,
         status: c.status,
         connected_at_ms: c.connected_at_ms,
         last_seen_ms: c.last_seen_ms,
@@ -837,14 +1130,13 @@ pub fn Hub.user_connections(h: Hub, user: str) -> Vec<u64> {
 }
 
 pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) -> Result<bool, str> {
-    let idx = h.conn_index(id)
-    if idx < 0 { return .Err("unknown connection: ${id}") }
-    let c = h.conns[idx.to_u64()].clone()
-    if c.closed { return .Err("connection is closed: ${id}") }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let c = h.conns[idx].clone()
     let changed = status_name(c.status) != status_name(status)
     c.status = status
     c.last_seen_ms = now_ms
-    h.conns[idx.to_u64()] = c.clone()
+    h.conns[idx] = c.clone()
     if changed {
         h.emit("status_changed", id, c.user, "", status_name(status), now_ms)
     }
@@ -852,15 +1144,16 @@ pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) 
 }
 
 // Record activity (a pong, or any inbound frame): refreshes presence
-// and clears the outstanding-ping clock.
+// and clears the outstanding-ping clock. Activity never extends a
+// principal past its expiry: an expired or revoked connection reads
+// as dead here and is expired by sweep.
 pub fn Hub.touch(mut h: Hub, id: u64, now_ms: u64) -> bool {
-    let idx = h.conn_index(id)
-    if idx < 0 { return false }
-    let c = h.conns[idx.to_u64()].clone()
-    if c.closed { return false }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(_) => return false }
+    let c = h.conns[idx].clone()
     c.last_seen_ms = now_ms
     c.last_ping_ms = now_ms
-    h.conns[idx.to_u64()] = c
+    h.conns[idx] = c
     true
 }
 
@@ -1015,14 +1308,18 @@ pub fn Hub.room_member_count(h: Hub, name: str) -> u64 {
 }
 
 // Join a room, auto-creating it with the default capacity when absent.
-// Ok(false) when already a member; Err when full or the connection is
-// unknown/closed.
+// Requires a join scope covering the room (checked before any room is
+// created, so a refused join leaves no trace). Ok(false) when already
+// a member; Err when unauthorized, full, expired/revoked, or the
+// connection is unknown/closed.
 pub fn Hub.join(mut h: Hub, id: u64, name: str, now_ms: u64) -> Result<bool, str> {
     if !valid_name(name) { return .Err("invalid room name: ${name}") }
-    let idx = h.conn_index(id)
-    if idx < 0 { return .Err("unknown connection: ${id}") }
-    if h.conns[idx.to_u64()].closed { return .Err("connection is closed: ${id}") }
-    if rt_contains_str(h.conns[idx.to_u64()].rooms, name) { return .Ok(false) }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !rt_scopes_allow(h.conns[idx].scopes, "join", name) {
+        return .Err("not authorized to join room: ${name}")
+    }
+    if rt_contains_str(h.conns[idx].rooms, name) { return .Ok(false) }
     if h.room_index(name) < 0 {
         let created = h.create_room(name, 0, now_ms)
         match created {
@@ -1037,10 +1334,10 @@ pub fn Hub.join(mut h: Hub, id: u64, name: str, now_ms: u64) -> Result<bool, str
     }
     r.members.push(id)
     h.room_list[ri] = r
-    let c = h.conns[idx.to_u64()].clone()
+    let c = h.conns[idx].clone()
     c.rooms.push(name.clone())
     c.last_seen_ms = now_ms
-    h.conns[idx.to_u64()] = c.clone()
+    h.conns[idx] = c.clone()
     h.emit("room_joined", id, c.user, name, status_name(c.status), now_ms)
     .Ok(true)
 }
@@ -1085,18 +1382,24 @@ pub fn Hub.is_member(h: Hub, id: u64, name: str) -> bool {
 
 // ---------- pub/sub topics ----------
 
-pub fn Hub.subscribe(mut h: Hub, id: u64, pattern: str) -> Result<bool, str> {
+// Subscribe to a topic pattern. Requires a subscribe scope whose
+// pattern covers the requested one: a chat.# grant may subscribe to
+// chat.*.messages, but a chat.*.messages grant may not subscribe to
+// chat.# or # and widen its view.
+pub fn Hub.subscribe(mut h: Hub, id: u64, pattern: str, now_ms: u64) -> Result<bool, str> {
     if !valid_pattern(pattern) { return .Err("invalid topic pattern: ${pattern}") }
-    let idx = h.conn_index(id)
-    if idx < 0 { return .Err("unknown connection: ${id}") }
-    let c = h.conns[idx.to_u64()].clone()
-    if c.closed { return .Err("connection is closed: ${id}") }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !rt_scopes_allow(h.conns[idx].scopes, "subscribe", pattern) {
+        return .Err("not authorized to subscribe: ${pattern}")
+    }
+    let c = h.conns[idx].clone()
     if rt_contains_str(c.subscriptions, pattern) { return .Ok(false) }
     if c.subscriptions.len() >= h.cfg.max_subscriptions_per_connection {
         return .Err("subscription limit reached")
     }
     c.subscriptions.push(pattern.clone())
-    h.conns[idx.to_u64()] = c
+    h.conns[idx] = c
     .Ok(true)
 }
 
@@ -1274,6 +1577,20 @@ priv fn Hub.deliver(mut h: Hub, targets: Vec<u64>, e: Envelope, now_ms: u64) -> 
     d
 }
 
+// Stamp a client-originated envelope with the sender's verified
+// identity and the hub's clock, overwriting whatever the client put
+// in from_connection/from_user/ts_ms (e.g. a forged "admin" sender in
+// a decoded envelope).
+priv fn Hub.stamp_from(h: Hub, idx: u64, e: Envelope, now_ms: u64) -> Envelope {
+    let out = e.clone()
+    out.from_connection = h.conns[idx].id
+    out.from_user = h.conns[idx].user.clone()
+    out.ts_ms = now_ms
+    out
+}
+
+// Trusted server operation: send to one connection. Never forward a
+// raw client envelope through this; use send_to_from for client DMs.
 pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     let v = h.validate_envelope(e)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
@@ -1281,37 +1598,87 @@ pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Deli
     .Ok(h.deliver([id], e, now_ms))
 }
 
+// Client direct message: requires a send scope covering the target's
+// user, and the sender identity/timestamp are hub-stamped.
+pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let live = h.live_conn(sender_id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let tidx = h.conn_index(target_id)
+    if tidx < 0 || h.conns[tidx.to_u64()].closed {
+        return .Err("unknown or closed connection: ${target_id}")
+    }
+    let target_user = h.conns[tidx.to_u64()].user.clone()
+    if !rt_scopes_allow(h.conns[idx].scopes, "send", target_user) {
+        return .Err("not authorized to send to user: ${target_user}")
+    }
+    let out = h.stamp_from(idx, e, now_ms)
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let _ = h.touch(sender_id, now_ms)
+    .Ok(h.deliver([target_id], out, now_ms))
+}
+
 // Every open connection belonging to the user (multi-device fan-out).
+// Trusted server operation.
 pub fn Hub.send_to_user(mut h: Hub, user: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     let v = h.validate_envelope(e)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     .Ok(h.deliver(h.user_connections(user), e, now_ms))
 }
 
-// Every open connection on the hub.
+// Every open connection on the hub. Trusted server operation.
 pub fn Hub.broadcast(mut h: Hub, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     h.broadcast_except(0, e, now_ms)
 }
 
+// Broadcast to everyone except one connection. With exclude_id 0 this
+// is the trusted server broadcast; with a real connection id it is a
+// client broadcast: the sender must hold a broadcast:* scope and the
+// envelope's sender/timestamp are hub-stamped.
 pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
-    let v = h.validate_envelope(e)
+    let out = e.clone()
+    if exclude_id > 0 {
+        let live = h.live_conn(exclude_id, now_ms)
+        let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if !rt_scopes_allow(h.conns[idx].scopes, "broadcast", "") {
+            return .Err("not authorized to broadcast")
+        }
+        out = h.stamp_from(idx, e, now_ms)
+    }
+    let v = h.validate_envelope(out)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let targets = Vec.new<u64>()
     for c in h.conns {
         if !c.closed && c.id != exclude_id { targets.push(c.id) }
     }
-    .Ok(h.deliver(targets, e, now_ms))
+    if exclude_id > 0 {
+        let _ = h.touch(exclude_id, now_ms)
+    }
+    .Ok(h.deliver(targets, out, now_ms))
 }
 
+// Trusted server operation: room fan-out including every member.
 pub fn Hub.broadcast_room(mut h: Hub, room: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     h.broadcast_room_except(room, 0, e, now_ms)
 }
 
 // Room fan-out; the envelope's room is set to the target room. The
-// except form is the chat pattern: everyone in the room but the sender.
+// except form is the chat pattern: everyone in the room but the
+// sender. With a real exclude_id the sender must be a member of the
+// room (a non-member cannot inject into a room they never joined)
+// and the sender/timestamp are hub-stamped; exclude_id 0 is the
+// trusted server form.
 pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     if h.room_index(room) < 0 { return .Err("unknown room: ${room}") }
     let out = e.clone()
+    if exclude_id > 0 {
+        let live = h.live_conn(exclude_id, now_ms)
+        let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if !rt_contains_str(h.conns[idx].rooms, room) {
+            return .Err("sender is not a member of room: ${room}")
+        }
+        out = h.stamp_from(idx, e, now_ms)
+    }
     out.room = room.clone()
     let v = h.validate_envelope(out)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
@@ -1321,11 +1688,15 @@ pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Enve
             targets.push(member)
         }
     }
+    if exclude_id > 0 {
+        let _ = h.touch(exclude_id, now_ms)
+    }
     .Ok(h.deliver(targets, out, now_ms))
 }
 
 // Topic fan-out to every matching subscriber; the envelope's topic is
-// set to the publish topic.
+// set to the publish topic. Trusted server operation; client
+// publishes go through publish_from.
 pub fn Hub.publish(mut h: Hub, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
     if !valid_topic(topic) { return .Err("invalid topic: ${topic}") }
     let out = e.clone()
@@ -1335,18 +1706,21 @@ pub fn Hub.publish(mut h: Hub, topic: str, e: Envelope, now_ms: u64) -> Result<D
     .Ok(h.deliver(h.subscribers(topic), out, now_ms))
 }
 
-// Publish on behalf of a connection: from_connection/from_user are
-// filled in and the sender's activity clock refreshes. The sender also
-// receives the message when subscribed; use broadcast_room_except for
-// the exclude-the-sender chat pattern.
+// Publish on behalf of a connection: requires a publish scope whose
+// pattern matches the topic (so a tenant-scoped grant cannot publish
+// into another tenant's topics), from_connection/from_user/ts_ms are
+// hub-stamped over whatever the client sent, and the sender's
+// activity clock refreshes. The sender also receives the message when
+// subscribed; use broadcast_room_except for the exclude-the-sender
+// chat pattern.
 pub fn Hub.publish_from(mut h: Hub, id: u64, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
-    let idx = h.conn_index(id)
-    if idx < 0 || h.conns[idx.to_u64()].closed {
-        return .Err("unknown or closed connection: ${id}")
+    if !valid_topic(topic) { return .Err("invalid topic: ${topic}") }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !rt_scopes_allow(h.conns[idx].scopes, "publish", topic) {
+        return .Err("not authorized to publish to topic: ${topic}")
     }
-    let out = e.clone()
-    out.from_connection = id
-    out.from_user = h.conns[idx.to_u64()].user.clone()
+    let out = h.stamp_from(idx, e, now_ms)
     let r = h.publish(topic, out, now_ms)
     match r {
         .Ok(d) => {
@@ -1444,22 +1818,38 @@ pub fn Hub.heartbeat_deadline(h: Hub, id: u64) -> Option<u64> {
     .Some(h.conns[idx.to_u64()].last_seen_ms + h.cfg.heartbeat_timeout_ms)
 }
 
-// Expire connections silent for longer than the heartbeat timeout:
-// they leave their rooms, emit expired, and are forgotten. Returns the
-// expired ids for the caller to close on its transport.
+// Expire connections silent for longer than the heartbeat timeout,
+// and connections whose principal has expired or whose session was
+// revoked no matter how fresh their heartbeat is (activity never
+// extends a credential). They leave their rooms, emit expired with
+// status heartbeat_timeout / auth_expired / revoked, and are
+// forgotten. Returns the expired ids for the caller to close on its
+// transport.
 pub fn Hub.sweep(mut h: Hub, now_ms: u64) -> Vec<u64> {
     let expired = Vec.new<u64>()
+    let reasons = Vec.new<str>()
     for c in h.conns {
-        if !c.closed && rt_elapsed(now_ms, c.last_seen_ms) > h.cfg.heartbeat_timeout_ms {
+        if c.closed { continue }
+        if h.is_revoked(c.session_id) {
             expired.push(c.id)
+            reasons.push("revoked")
+        } else if c.expires_at_ms > 0 && now_ms >= c.expires_at_ms {
+            expired.push(c.id)
+            reasons.push("auth_expired")
+        } else if rt_elapsed(now_ms, c.last_seen_ms) > h.cfg.heartbeat_timeout_ms {
+            expired.push(c.id)
+            reasons.push("heartbeat_timeout")
         }
     }
+    let n: u64 = 0
     for id in expired {
+        let reason = reasons[n]
+        n = n + 1
         let idx = h.conn_index(id)
         if idx < 0 { continue }
         let user = h.conns[idx.to_u64()].user.clone()
         h.strip_rooms(id, now_ms)
-        h.emit("expired", id, user, "", "heartbeat_timeout", now_ms)
+        h.emit("expired", id, user, "", reason, now_ms)
         let out = Vec.new<ConnState>()
         for x in h.conns {
             if x.id != id { out.push(x.clone()) }

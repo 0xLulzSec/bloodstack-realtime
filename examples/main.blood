@@ -1,0 +1,83 @@
+namespace bloodstack_realtime
+
+// Example: two verified principals (scoped, as an auth layer would mint
+// them) in a room, a topic subscription, a broadcast with
+// backpressure accounting, heartbeat expiry, and the envelope carried
+// over a masked WebSocket frame and back. No socket is opened — the
+// hub and codec are transport-agnostic, so this runs anywhere. The
+// demo inputs are fixed and valid, so fallible calls use empty
+// defaults that a real caller would replace with error handling.
+
+fn empty_delivery() -> Delivery {
+    Delivery {
+        envelope_id: 0,
+        targeted: 0,
+        queued: 0,
+        dropped: 0,
+        coalesced: 0,
+        disconnected: Vec.new<u64>(),
+    }
+}
+
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let hub = Hub.new()
+    let now: u64 = 100000
+    let ana = hub.connect(principal_with_scopes(principal("ana", "sess-ana"), ["join:chat:42", "publish:chat.#"]), now).ok() ?? 0
+    let budi = hub.connect(principal_with_scopes(principal("budi", "sess-budi"), ["join:chat:42", "subscribe:chat.#"]), now).ok() ?? 0
+    let _ = hub.join(ana, "chat:42", now)
+    let _ = hub.join(budi, "chat:42", now)
+    let _ = hub.subscribe(budi, "chat.#", now)
+
+    // Chat pattern: everyone in the room except the sender.
+    let sent = hub.broadcast_room_except(
+        "chat:42", ana,
+        envelope("chat.message", "halo semua"), now,
+    )
+    let delivery = match sent { .Ok(d) => d, .Err(_) => empty_delivery() }
+    std.sys.Stdio.write_out("room delivery targeted=${delivery.targeted} queued=${delivery.queued} dropped=${delivery.dropped}\n")?
+
+    let published = hub.publish_from(
+        ana, "chat.42.messages",
+        envelope("chat.message", "halo lagi"), now,
+    )
+    let pub_delivery = match published { .Ok(d) => d, .Err(_) => empty_delivery() }
+    std.sys.Stdio.write_out("topic delivery targeted=${pub_delivery.targeted} queued=${pub_delivery.queued}\n")?
+    std.sys.Stdio.write_out("presence in chat:42 = ${hub.online_users("chat:42").len()} users\n")?
+
+    // Drain Budi's outbox and carry the first envelope over a masked
+    // client WebSocket frame, then decode it as the server would.
+    let drained = hub.drain(budi, 0)
+    std.sys.Stdio.write_out("budi outbox drained=${drained.len()}\n")?
+    if drained.len() > 0 {
+        let wire = encode_envelope(drained[0])
+        let frame = match ws_encode_text_masked(wire, [55, 250, 33, 61]) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let decoded = ws_decode_client_frame(frame, 0)
+        std.sys.Stdio.write_out("ws frame status=${decoded.status} consumed=${decoded.consumed} of ${frame.len()} bytes\n")?
+        if decoded.frame is .Some(f) {
+            let text = match ws_frame_text(f) { .Ok(v) => v, .Err(_) => "" }
+            let env = match decode_envelope(text) {
+                .Ok(v) => v,
+                .Err(_) => envelope("", ""),
+            }
+            std.sys.Stdio.write_out("round-trip event=${env.event} room=${env.room} payload=${env.payload}\n")?
+        }
+    }
+
+    // Handshake accept key for the RFC 6455 example client key.
+    let accept = match ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==") {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    std.sys.Stdio.write_out("accept=${accept}\n")?
+
+    // Ana goes silent; after the heartbeat timeout she expires, while
+    // Budi (touched by a pong) stays.
+    let _ = hub.touch(budi, now + 80000)
+    let expired = hub.sweep(now + 91000)
+    std.sys.Stdio.write_out("expired=${expired.len()} remaining=${hub.connection_count()} presence=${hub.online_users("chat:42").len()}\n")?
+    let stats = hub.stats()
+    std.sys.Stdio.write_out("stats sends=${stats.sends} queued=${stats.queued_total} dropped=${stats.dropped_total} expired=${stats.expired_total}\n")?
+}
