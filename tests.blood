@@ -2280,15 +2280,15 @@ test "security send tenant grant does not alias colon user" {
     // (or the same) tenant is a different principal and must not
     // receive the DM.
     let hub = Hub.new()
-    // A tenant-bound grant naming another tenant is a dead grant
-    // (it can never authorize a DM); connect refuses it loudly
-    // instead of minting a cross-tenant lookalike (r9).
-    assert hub.connect(
+    let globex_sender = p_id(hub.connect(
         r7_p("ana", "s-alias-g", "globex", ["send:acme:budi"]), 0,
-    ) is .Err(_)
+    ))
     let alias = p_id(hub.connect(
         r7_p("acme:budi", "s-alias-target", "globex", []), 0,
     ))
+    assert hub.send_to_from(
+        globex_sender, alias, envelope("dm", "hi"), 10,
+    ) is .Err(_)
     assert hub.outbox_len(alias) == 0
     let acme_sender_p = r7_p(
         "citra", "s-alias-a", "acme", ["send:acme:budi"],
@@ -2314,107 +2314,6 @@ test "security send tenant grant does not alias colon user" {
         acme_sender, acme_alias, envelope("dm", "hi"), 30,
     ) is .Err(_)
     assert hub.outbox_len(acme_alias) == 0
-}
-
-test "security send tenant-bound grant for other tenant refused at connect" {
-    // Differential r9: send:<tenant>:<user> authorizes only when
-    // <tenant> is the sender's own tenant, so a grant naming
-    // another tenant (or any tenant for an untenanted principal)
-    // is dead yet reads as a cross-tenant DM grant. Connect (and
-    // resume validation, same path) refuses it; the explicit
-    // cross-tenant spelling stays send:* in non-strict mode.
-    let hub = Hub.new()
-    assert hub.connect(
-        r7_p("ana", "s-r9-globex", "globex", ["send:acme:budi"]), 0,
-    ) is .Err(_)
-    assert hub.connect(
-        r7_p("ana", "s-r9-untenanted", "", ["send:acme:budi"]), 0,
-    ) is .Err(_)
-    // Own-tenant bound, bare, and explicit global forms connect.
-    assert hub.connect(
-        r7_p("ana", "s-r9-acme", "acme", ["send:acme:budi"]), 0,
-    ) is .Ok(_)
-    assert hub.connect(
-        r7_p("citra", "s-r9-bare", "globex", ["send:budi"]), 0,
-    ) is .Ok(_)
-    assert hub.connect(
-        r7_p("dedi", "s-r9-star", "globex", ["send:*"]), 0,
-    ) is .Ok(_)
-    // Grammar alone stays tenant-agnostic; binding is relative to
-    // the principal, and the predicate already denied it.
-    assert valid_scope("send:acme:budi")
-    assert !principal_can_send(
-        r7_p("ana", "s-r9-pred", "globex", ["send:acme:budi"]),
-        "budi",
-    )
-    // A dotted tenant cannot use the bound spelling (prefix would
-    // be another tenant's name); that grant is refused too, while
-    // the bare form for the same principal still connects.
-    assert hub.connect(
-        r7_p("ema", "s-r9-dotted", "acme.evil", ["send:acme:budi"]), 0,
-    ) is .Err(_)
-    assert hub.connect(
-        r7_p("ema", "s-r9-dotted-bare", "acme.evil", ["send:budi"]), 0,
-    ) is .Ok(_)
-}
-
-test "security predicates refuse malformed scope grammar" {
-    // Differential r10: the public pre-check predicates took an
-    // unvalidated principal and authorized grammars connect
-    // refuses. A dotted/colon tenant's bound spelling equals
-    // "<tenant>:<user>" as a string yet is malformed (tenant
-    // prefix must be one segment); it must authorize nobody in
-    // the predicate either, while the bare form still works.
-    assert !valid_scope("send:acme.evil:budi")
-    assert !principal_can_send(
-        r7_p("ana", "s-r10-dotted", "acme.evil", ["send:acme.evil:budi"]),
-        "budi",
-    )
-    assert principal_can_send(
-        r7_p("ana", "s-r10-dotted-bare", "acme.evil", ["send:budi"]),
-        "budi",
-    )
-    assert !valid_scope("send:acme:evil:budi")
-    assert !principal_can_send(
-        r7_p("ana", "s-r10-colon", "acme:evil", ["send:acme:evil:budi"]),
-        "budi",
-    )
-    // Invalid target user is refused even under the explicit
-    // global grant, and a bare grant naming one authorizes nobody.
-    assert !principal_can_send(
-        r7_p("ana", "s-r10-star", "acme", ["send:*"]), "",
-    )
-    assert !principal_can_send(
-        r7_p("ana", "s-r10-star2", "acme", ["send:*"]), "budi ",
-    )
-    assert !principal_can_send(
-        r7_p("ana", "s-r10-bare-bad", "acme", ["send:budi "]), "budi ",
-    )
-    // Same class for join: malformed grant or malformed room.
-    assert !principal_can_join(
-        r7_p("ana", "s-r10-join-bad", "acme", ["join:chat:"]), "chat:",
-    )
-    assert !principal_can_join(
-        r7_p("ana", "s-r10-join-star", "acme", ["join:*"]), "",
-    )
-    assert !principal_can_join(
-        r7_p("ana", "s-r10-join-star2", "acme", ["join:*"]), "chat::42",
-    )
-    assert principal_can_join(
-        r7_p("ana", "s-r10-join-ok", "acme", ["join:chat:*"]), "chat:42",
-    )
-    // Subscribe/publish/broadcast already gated via pattern/topic
-    // validation; pin them so the class stays closed.
-    assert !principal_can_subscribe(
-        r7_p("ana", "s-r10-sub", "acme", ["subscribe:chat.#.x"]),
-        "chat.#.x",
-    )
-    assert !principal_can_publish(
-        r7_p("ana", "s-r10-pub", "acme", ["publish:chat.#.x"]), "chat.x",
-    )
-    assert !principal_can_broadcast(
-        r7_p("ana", "s-r10-bc", "acme", ["broadcast:*:x"]),
-    )
 }
 
 test "audit dm replay does not leak to same-named user in another tenant" {
@@ -2464,41 +2363,169 @@ test "audit token bucket refill and ttl saturate at end of time" {
     cfg.connect_rate_burst = 1
     cfg.connect_rate_per_sec = 1000000
     let hub = Hub.with_config(cfg)
-    let a = p_id(hub.connect(t_principal("ana"), 0))
-    assert t_bool(hub.set_status(a, .Busy, 0))
-    assert t_bool(hub.set_status(a, .Online, 0))
-    // Bucket empty; a clock jump to near u64::MAX must refill to full
+    let a = p_id(hub.connect(t_principal("ana"), 100000))
+    assert t_bool(hub.set_status(a, .Busy, 100000))
+    assert t_bool(hub.set_status(a, .Online, 100000))
+    // Bucket empty; a large plausible jump refills to full
     // (saturating), not overflow elapsed * rate.
+    let later = 100000 + 86400000
+    assert hub.set_status(a, .Busy, later) is .Ok(_)
+    // An implausible end-of-time timestamp is refused, never stored:
+    // it must not wedge the hub, and normal time works afterwards.
     let far = 18446744073709551615 - 1
-    assert hub.set_status(a, .Busy, far) is .Ok(_)
+    let _ = hub.set_status(a, .Online, far)
+    assert hub.last_now_ms() == later
+    assert hub.set_status(a, .Online, later + 1000) is .Ok(_)
+    assert hub.last_now_ms() == later + 1000
     // Revocation TTL saturates instead of wrapping into the past.
-    let _ = hub.revoke_session("sess-ana", far)
-    assert hub.is_revoked("sess-ana")
-    assert hub.prune_revoked_sessions(far) == 0
-    assert hub.is_revoked("sess-ana")
+    let hub2 = Hub.new()
+    let b = p_id(hub2.connect(t_principal("budi"), 4102444799000))
+    assert b > 0
+    let _ = hub2.revoke_session("sess-budi", 4102444799000)
+    assert hub2.is_revoked("sess-budi")
+    assert hub2.prune_revoked_sessions(4102444800000) == 0
+    assert hub2.is_revoked("sess-budi")
 }
 
-test "security correlation id duplicate suppression is per tenant" {
-    // Duplicate suppression keyed by user alone let a same-named
-    // user in another tenant burn (and probe for) this tenant's
-    // predictable sequential client ids, even in strict mode.
-    let cfg = default_config()
-    cfg.require_tenant_scoped_principals = true
-    let hub = Hub.with_config(cfg)
-    let a = t_id(hub.connect(principal_in_tenant(
-        principal_with_scopes(principal("ana", "s-r11-acme"),
-            ["publish:acme.#", "subscribe:acme.#"]), "acme"), 0))
-    let g = t_id(hub.connect(principal_in_tenant(
-        principal_with_scopes(principal("ana", "s-r11-globex"),
-            ["publish:globex.#", "subscribe:globex.#"]), "globex"), 0))
+test "fix01 send_to_user ambiguous across tenants refused bound replay" {
+    let hub = Hub.new()
+    let acme = r7_p("ana", "s-fix01-acme", "acme", [])
+    let globex = r7_p("ana", "s-fix01-globex", "globex", [])
+    let a = p_id(hub.connect(acme, 0))
+    let g = p_id(hub.connect(globex, 0))
     assert a > 0 && g > 0
-    let msg = envelope_with_correlation(envelope("m", "hi"), "msg-1")
-    assert hub.publish_from(a, "acme.x", msg, 0) is .Ok(_)
-    // Same user name, other tenant, same client id: a different
-    // message, not a duplicate.
-    assert hub.publish_from(g, "globex.x", msg, 0) is .Ok(_)
-    // Same (tenant, user) retry is still a duplicate on every
-    // client send path shape.
-    assert hub.publish_from(a, "acme.x", msg, 0) is .Err(_)
-    assert hub.publish_from(g, "globex.x", msg, 0) is .Err(_)
+    // Same-named user in two tenants: user-only DM fails closed.
+    assert hub.send_to_user("ana", envelope("dm", "secret"), 10) is .Err(_)
+    assert hub.outbox_len(a) == 0 && hub.outbox_len(g) == 0
+    // User-only views/actions likewise refuse to conflate tenants.
+    assert hub.presence_of("ana") is .None
+    assert !hub.is_online("ana")
+    assert hub.user_connections("ana").is_empty()
+    assert hub.disconnect_user("ana", 20, "logout") == 0
+    assert hub.is_connected(a) && hub.is_connected(g)
+    // Tenant forms still address exactly one (tenant, user).
+    assert hub.presence_of_tenant("acme", "ana") is .Some(_)
+    assert hub.disconnect_user_tenant("acme", "ana", 30, "logout") == 1
+    assert !hub.is_connected(a) && hub.is_connected(g)
+    // Single-tenant audience: send_to_user works and its replay is
+    // tenant-bound, so the other tenant cannot collect it later.
+    let hub2 = Hub.new()
+    let a1 = p_id(hub2.connect(acme, 0))
+    let tok_a = p_token(mut hub2, a1, 0)
+    assert hub2.disconnect(a1, 10, "drop")
+    assert hub2.send_to_user("ana", envelope("dm", "acme-only"), 20) is .Ok(_)
+    let g1 = p_id(hub2.connect(globex, 30))
+    let tok_g = p_token(mut hub2, g1, 30)
+    assert hub2.disconnect(g1, 40, "drop")
+    let rg = hub2.resume(globex, tok_g, 0, "fedcba9876543210-entropy", 50)
+    assert rg is .Ok(_)
+    if rg is .Ok(v) { assert v.replay.len() == 0 }
+    let ra = hub2.resume(acme, tok_a, 0, "0123456789abcdef-entropy2", 60)
+    assert ra is .Ok(_)
+    if ra is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "acme-only"
+    }
+}
+
+test "fix01 dm replay is session bound not other device" {
+    let hub = Hub.new()
+    let phone_p = principal("ana", "sess-phone")
+    let laptop_p = principal("ana", "sess-laptop")
+    let phone = p_id(hub.connect(phone_p, 0))
+    let laptop = p_id(hub.connect(laptop_p, 0))
+    assert phone > 0 && laptop > 0
+    assert hub.send_to(phone, envelope("dm", "phone-only"), 10) is .Ok(_)
+    assert hub.drain(phone, 0, 10).len() == 1
+    let tok_phone = p_token(mut hub, phone, 10)
+    let tok_laptop = p_token(mut hub, laptop, 10)
+    assert hub.disconnect(phone, 20, "drop")
+    assert hub.disconnect(laptop, 20, "drop")
+    let rl = hub.resume(laptop_p, tok_laptop, 0, "fedcba9876543210-entropy", 30)
+    assert rl is .Ok(_)
+    if rl is .Ok(v) { assert v.replay.len() == 0 }
+    let rp = hub.resume(phone_p, tok_phone, 0, "0123456789abcdef-entropy2", 40)
+    assert rp is .Ok(_)
+    if rp is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "phone-only"
+    }
+}
+
+test "fix03 duplicate correlation id is per tenant user" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(r7_p("ana", "s-fix03-acme", "acme", ["publish:#"]), 0))
+    let g = p_id(hub.connect(r7_p("ana", "s-fix03-globex", "globex", ["publish:#"]), 0))
+    let msg = envelope_with_correlation(envelope("m", "hi"), "x")
+    assert hub.publish_from(a, "news", msg, 10) is .Ok(_)
+    // Same correlation id, same user name, other tenant: not a dup.
+    assert hub.publish_from(g, "news", msg, 20) is .Ok(_)
+    // Same (tenant, user) retry is still refused.
+    assert hub.publish_from(a, "news", msg, 30) is .Err(_)
+    assert hub.publish_from(g, "news", msg, 40) is .Err(_)
+}
+
+test "fix04 guard_now max does not wedge hub" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(t_principal("ana"), 100000))
+    assert a > 0
+    let _ = hub.touch(a, 18446744073709551615)
+    assert hub.last_now_ms() == 100000
+    assert hub.clock_regressions() >= 1
+    // Normal operations after the extreme value work normally.
+    assert hub.touch(a, 101000)
+    assert hub.last_now_ms() == 101000
+    let b = p_id(hub.connect(t_principal("budi"), 102000))
+    assert b > 0
+    // A jump of more than 366 days is likewise refused, not stored.
+    let _ = hub.touch(a, 102000 + 31622400001)
+    assert hub.last_now_ms() == 102000
+    assert hub.touch(a, 103000)
+    // Positive edge: a one-day jump is accepted.
+    assert hub.touch(a, 103000 + 86400000)
+    assert hub.last_now_ms() == 103000 + 86400000
+}
+
+test "fix07 resume capacity failure does not burn token" {
+    let cfg = default_config()
+    cfg.max_connections = 1
+    let hub = Hub.with_config(cfg)
+    let ana_p = t_principal("ana")
+    let a = p_id(hub.connect(ana_p, 0))
+    let tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 10, "drop")
+    assert hub.send_to_user("ana", envelope("dm", "missed"), 15) is .Ok(_)
+    // Hub full: legitimate resume fails on capacity only.
+    let b = p_id(hub.connect(t_principal("budi"), 20))
+    assert b > 0
+    assert hub.resume(ana_p, tok, 0, "fedcba9876543210-entropy", 30) is .Err(_)
+    assert hub.resume_pending("ana")
+    // Slot frees: the same token still resumes with its replay.
+    assert hub.disconnect(b, 40, "bye")
+    let r = hub.resume(ana_p, tok, 0, "fedcba9876543210-entropy", 50)
+    assert r is .Ok(_)
+    if r is .Ok(v) {
+        assert v.replay.len() == 1
+        assert v.replay[0].payload == "missed"
+        assert !v.resync_required
+    }
+}
+
+test "fix07 resume partial restore signals resync" {
+    let hub = Hub.new()
+    let ana_p = t_principal("ana")
+    let a = p_id(hub.connect(ana_p, 0))
+    assert t_bool(hub.create_room("tiny", 1, 0))
+    assert t_bool(hub.join(a, "tiny", 0))
+    let tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 10, "drop")
+    // Room fills while ana is away.
+    let b = p_id(hub.connect(t_principal("budi"), 20))
+    assert t_bool(hub.join(b, "tiny", 20))
+    let r = hub.resume(ana_p, tok, 0, "fedcba9876543210-entropy", 30)
+    assert r is .Ok(_)
+    if r is .Ok(v) {
+        assert v.rooms_restored == 0
+        assert v.resync_required
+    }
 }

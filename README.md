@@ -212,7 +212,7 @@ monotonic source; the guard is the seatbelt, not the steering.
 | `hub.connect(principal, now_ms) -> Result<u64, str>` | Register a connection for a verified `Principal` (build with `principal(user, session_id)`, `principal_in_tenant`, `principal_with_scopes`, `principal_grant`, `principal_expiring`); returns its id. Refuses invalid/expired principals, revoked sessions, malformed scopes, connections past `max_connections` / per-(tenant,user) / per-tenant caps, unbound tenant scopes when `require_tenant_scoped_principals` is set, and fresh connects past the per-(tenant,user) connect-churn rate (`connect_rate_per_sec`/`connect_rate_burst`, retained across disconnect; resume reconnects exempt). There is no connect-by-user-string. `hub.tenant_connection_count(tenant)` reads the fairness accounting. |
 | `hub.revoke_session(session_id, now_ms) -> u64` / `hub.is_revoked(session_id)` | Revoke a token/session: live connections using it are cut, reconnecting and resuming with it are refused. Returns connections cut. Entries are pruned after `revoked_session_ttl_ms` (set it above the longest credential lifetime) or at an explicit `revoke_session_until(session_id, now_ms, expires_at_ms)`; the store is capped at `max_revoked_sessions`, oldest evicted first and counted. `prune_revoked_sessions(now_ms)` / `revoked_count()` expose the pruning. |
 | `hub.issue_resume_token(id, entropy, now_ms)` / `hub.resume(principal, token, last_seen_id, entropy, now_ms)` | Reconnect/resume, below. |
-| `hub.disconnect_user(user, now_ms, reason) -> u64` / `hub.disconnect_user_tenant(tenant, user, now_ms, reason)` | Cut every device of a user without revoking sessions (and forget their resume state). The user-only form is cross-tenant by design (a same-named user in another tenant is cut too) and fails closed (0) under `require_tenant_scoped_principals`; the tenant form cuts exactly one (tenant, user). Empty tenant = untenanted principals only. |
+| `hub.disconnect_user(user, now_ms, reason) -> u64` / `hub.disconnect_user_tenant(tenant, user, now_ms, reason)` | Cut every device of a user without revoking sessions (and forget their resume state). The user-only form fails closed (0) when the named user's audience spans more than one tenant, and always under `require_tenant_scoped_principals`; the tenant form cuts exactly one (tenant, user). Empty tenant = untenanted principals only. |
 | `hub.disconnect(id, now_ms, reason) -> bool` | Forget a connection: an open one leaves its rooms and emits `room_left` + `disconnected`; a hub-closed slow consumer is simply forgotten. |
 | `hub.connection(id)` / `hub.connections()` / `hub.all_connections()` | Snapshots (`Connection`): user, status, timestamps, rooms, subscriptions, outbox depth/bytes, closed flag and reason. `connections()` is open only. |
 | `hub.is_connected(id)` / `hub.connection_count()` / `hub.user_connections(user)` / `hub.user_connections_tenant(tenant, user)` | Liveness and multi-device lookup. `user_connections` is user-only/cross-tenant and fails closed (empty) under `require_tenant_scoped_principals`; the tenant form returns one (tenant, user)'s ids. |
@@ -244,7 +244,7 @@ separator) — see `valid_name`.
 
 | Call | Meaning |
 |---|---|
-| `hub.subscribe(id, pattern, now_ms)` / `hub.unsubscribe(id, pattern)` | Manage a connection's patterns (bounded by `max_subscriptions_per_connection`; duplicates are `Ok(false)`). Subscribing requires a `subscribe:` scope whose pattern **covers** the requested one — a `chat.*.messages` grant cannot subscribe to `chat.#` or `#` and widen its view. `pattern_covers(grant, requested)` and `principal_can_join/subscribe/publish/send/broadcast` expose the same checks (malformed scopes and malformed room/user targets authorize nobody there either, exactly as at connect). |
+| `hub.subscribe(id, pattern, now_ms)` / `hub.unsubscribe(id, pattern)` | Manage a connection's patterns (bounded by `max_subscriptions_per_connection`; duplicates are `Ok(false)`). Subscribing requires a `subscribe:` scope whose pattern **covers** the requested one — a `chat.*.messages` grant cannot subscribe to `chat.#` or `#` and widen its view. `pattern_covers(grant, requested)` and `principal_can_join/subscribe/publish/send/broadcast` expose the same checks. |
 | `hub.subscriptions(id)` | A connection's patterns. |
 | `hub.subscribers(topic)` / `hub.subscriber_count(topic)` | Open connections matching a topic, each listed once however many patterns match. |
 | `valid_topic(topic)` / `valid_pattern(pattern)` / `topic_matches(pattern, topic)` | Topic grammar and matching: `*` is one segment, trailing `#` is zero or more. |
@@ -274,8 +274,8 @@ members as replay recipients by setting those fields.
 | Call | Targets |
 |---|---|
 | `hub.send_to(id, env, now_ms)` | One connection (trusted server send). |
-| `hub.send_to_from(sender_id, target_id, env, now_ms)` | Client DM: `send:` scope checked against the target user **in the sender's tenant** (bare `send:<user>` or tenant-bound `send:<tenant>:<user>`; only an explicit `send:*` crosses tenants and strict tenant mode refuses `send:*` at connect; wildcard lookalikes like `send:acme:*` are malformed, and a tenant-bound grant naming another tenant is refused at connect as a dead grant), sender stamped. |
-| `hub.send_to_user(user, env, now_ms)` | Every open connection of the user (trusted, user-only and cross-tenant by design — a same-named user in another tenant receives it live and on resume; refused outright under `require_tenant_scoped_principals`). |
+| `hub.send_to_from(sender_id, target_id, env, now_ms)` | Client DM: `send:` scope checked against the target user **in the sender's tenant** (bare `send:<user>` or tenant-bound `send:<tenant>:<user>`; only an explicit `send:*` crosses tenants and strict tenant mode refuses `send:*` at connect; wildcard lookalikes like `send:acme:*` are malformed), sender stamped. |
+| `hub.send_to_user(user, env, now_ms)` | Every open connection of the user (trusted, user-only; refused when the user's live/resume audience spans more than one tenant and outright under `require_tenant_scoped_principals`; single-tenant replay is tenant-bound). |
 | `hub.send_to_user_tenant(tenant, user, env, now_ms)` | Trusted DM to one user's connections in one tenant only (live plus tenant-bound resume replay; room/topic cleared). Empty tenant = untenanted principals only. |
 | `hub.broadcast(env, now_ms)` / `hub.broadcast_except(exclude_id, env, now_ms)` | Every open connection, optionally except one (trusted, cross-tenant by design; refused across tenants under `require_tenant_scoped_principals`). A non-zero `exclude_id` is a client broadcast: `broadcast:*` scope required, sender stamped. |
 | `hub.broadcast_tenant(tenant, env, now_ms)` / `hub.broadcast_tenant_except(tenant, exclude_id, env, now_ms)` | Trusted broadcast to one tenant only (live plus resume-pending, tenant-bound replay); room/topic cleared. |
@@ -320,9 +320,9 @@ strict mode cannot be silently undone by the trusted path;
 one tenant only, with tenant-bound replay, and
 `hub.send_to_user_tenant(tenant, user, env, now_ms)` is the
 tenant-bound form of the user DM: user names are not
-tenant-qualified, so plain `send_to_user` reaches a same-named user
-in every tenant (live and via its unbound replay entry) and is
-refused outright in strict mode. Use tenant rooms/topics,
+tenant-qualified, so plain `send_to_user` is refused whenever the
+named user's audience spans tenants (and outright in strict mode),
+with tenant-bound replay otherwise. Use tenant rooms/topics,
 `broadcast_tenant`, or `send_to_user_tenant` for tenant traffic. The connect-churn bucket
 store evicts only fully-refilled buckets, so eviction can never
 reset a principal's allowance; when no bucket is full a new
@@ -330,10 +330,8 @@ distinct principal is refused until refill instead.
 
 **Duplicate suppression.** On client send paths a non-empty
 `correlation_id` is the client's message id and must be unique per
-(tenant, user) within the last 1024 accepted — a same-named user
-in another tenant can neither burn nor probe for it; a retry after
-a lost ack is refused instead of delivered twice. Mint a fresh id
-per message.
+(tenant, user) within the last 1024 accepted; a retry after a lost ack is
+refused instead of delivered twice. Mint a fresh id per message.
 
 **Reconnect/resume.** `hub.issue_resume_token(id, entropy, now_ms)`
 mints a single-use resume token for a live connection from at least
@@ -512,7 +510,7 @@ reassembler cap.
 
 | Call | Meaning |
 |---|---|
-| `ws_check_upgrade_request(headers, allowed_origins, allowed_hosts) -> Result<WsUpgrade, str>` | Validate a client's request head fail-closed and return the parsed `WsUpgrade` (path, host, origin, key, offered subprotocols): 16 KiB / 64-header caps, no control characters or bare CR (every CR must be part of CRLF), a blank-line-terminated head, exact `GET <path> HTTP/1.1` (no HTAB, dot-segment or percent-encoded-separator/dot path), no obs-fold or duplicate critical headers, no body-framing headers (nonzero/duplicate `Content-Length`, any `Transfer-Encoding`/`Expect`; a single canonical `Content-Length: 0` is accepted), required valid `Host` (allowlisted when `allowed_hosts` is non-empty; empty accepts any valid Host), `Upgrade: websocket`, `Connection: Upgrade`, version 13, a well-formed key, token subprotocols — and the Origin check below. |
+| `ws_check_upgrade_request(headers, allowed_origins, allowed_hosts) -> Result<WsUpgrade, str>` | Validate a client's request head fail-closed and return the parsed `WsUpgrade` (path, host, origin, key, offered subprotocols): 16 KiB / 64-header caps, no control characters or bare CR (every CR must be part of CRLF), a blank-line-terminated head, exact `GET <path> HTTP/1.1`, no obs-fold or duplicate critical headers, required valid `Host` (allowlisted when `allowed_hosts` is non-empty; empty accepts any valid Host), `Upgrade: websocket`, `Connection: Upgrade`, version 13, a well-formed key, token subprotocols — and the Origin check below. |
 | `ws_check_upgrade_request_strict(headers, allowed_origins, allowed_hosts)` | Fail-closed variant: an empty `allowed_hosts` is refused instead of accepting any Host (DNS-rebinding / virtual-host confusion). Prefer it whenever the hub is reachable under more than one name. |
 | `ws_origin_allowed(origin, allowed)` / `ws_valid_origin(origin)` / `ws_valid_host(host)` | Exact Origin allowlist matching after normalization (lowercased scheme/host, default port stripped); subdomains, other schemes/ports, `null` and path-bearing origins never match. |
 | `ws_accept_key(client_key)` | `base64(SHA-1(key + GUID))`; the RFC 6455 example key `dGhlIHNhbXBsZSBub25jZQ==` yields `s3pPLMBiTxaQ9kYGzzhZRbK+xOo=`. |
@@ -544,9 +542,9 @@ The SSE `id:` is the envelope id, so a reconnecting client's
 |---|---|
 | `sse_encode(event, id, data)` / `sse_encode_envelope(env)` | One SSE block. Event names must pass `valid_name`, ids must be plain tokens, and data is split into one `data:` line per payload line — a payload containing `\n\ndata: forged` cannot inject a second event. |
 | `sse_parse_envelope(sse_event)` | Decode back to an envelope, refusing an SSE id/event that disagrees with the envelope inside. |
-| `SseParser.new(max_event_bytes)` / `parser.push_at(chunk, now_ms)` / `parser.reset()` | Incremental parser for arbitrary chunk splits; the partial block is byte-capped and deadline-capped (30 s default): drip bytes do not extend the deadline, a late terminator does not resurrect an expired partial, and overflow/expiry poisons the parser until reset. Clockless `push(chunk)` passes complete blocks but fails closed on partials while a deadline is configured; `SseParser.new_limited(max, timeout_ms)` sets the deadline (0 = explicitly none, clamped to 1 h); the byte cap is clamped to `SSE_MAX_EVENT_BYTES` (64 MiB, 0 = 1 MiB default) and `parser.event_cap_bytes()` reports the effective cap. Schedule a timer at `parser.partial_deadline_ms()` and call `parser.expire_partial(now_ms)` to reap a peer holding a partial block. Silence is bounded separately by an idle deadline (90 s default; it applies whether the buffer is empty or holding a partial block, and the earlier of the idle/partial deadlines reaps; `SseParser.new_full(max, partial_ms, idle_ms)` sets it, 0 = explicitly none, clamped to 1 h, `parser.idle_limit_ms()` reports it): heartbeat comments count as activity, empty chunks and expiry checks do not move it, a late chunk does not resurrect the stream, and clockless chunks fail closed once activity is clock-stamped. The first presented clock (chunk, empty tick, or `expire_idle` check) arms the idle clock, so a peer silent from connect is bounded once the transport presents the connect time. Schedule a timer at `parser.idle_deadline_ms()` and call `parser.expire_idle(now_ms)` to reap a silent peer. Comments, `retry:` and unknown fields follow the spec. |
+| `SseParser.new(max_event_bytes)` / `parser.push_at(chunk, now_ms)` / `parser.reset()` | Incremental parser for arbitrary chunk splits; the partial block is byte-capped and deadline-capped (30 s default): drip bytes do not extend the deadline, a late terminator does not resurrect an expired partial, and overflow/expiry poisons the parser until reset. Clockless `push(chunk)` passes complete blocks but fails closed on partials while a deadline is configured; `SseParser.new_limited(max, timeout_ms)` sets the deadline (0 = explicitly none, clamped to 1 h); the byte cap is clamped to `SSE_MAX_EVENT_BYTES` (64 MiB, 0 = 1 MiB default) and `parser.event_cap_bytes()` reports the effective cap. Schedule a timer at `parser.partial_deadline_ms()` and call `parser.expire_partial(now_ms)` to reap a peer holding a partial block. Silence with an empty buffer is bounded separately by an idle deadline (90 s default; `SseParser.new_full(max, partial_ms, idle_ms)` sets it, 0 = explicitly none, clamped to 1 h, `parser.idle_limit_ms()` reports it): heartbeat comments count as activity, empty chunks and expiry checks do not, a late chunk does not resurrect the stream, and clockless chunks fail closed once activity is clock-stamped. Schedule a timer at `parser.idle_deadline_ms()` and call `parser.expire_idle(now_ms)` to reap a silent peer. Comments, `retry:` and unknown fields follow the spec. |
 | `sse_heartbeat()` / `sse_comment(text)` / `sse_retry(ms)` | Comment heartbeat, sanitized comment (control characters refused), reconnection-delay hint (capped). |
-| `sse_check_request_head(head, allowed_origins, allowed_hosts)` / `sse_check_request_head_strict(...)` | Validate the SSE request head fail-closed (WS-handshake parity): 16 KiB / 64-header caps, no bare CR, a blank-line-terminated head, exact `GET <path> HTTP/1.1` (no HTAB, dot-segment or percent-encoded-separator/dot path), no obs-fold/trailing data/ambiguous path, no duplicate `Host`/`Origin`/`Cookie`/`Authorization`/`Last-Event-ID`/`Connection`/`Content-Length`, no body-framing headers (nonzero `Content-Length`, any `Transfer-Encoding`/`Expect`), `Upgrade` and a `Connection: Upgrade` token refused, required valid `Host` (strict refuses an empty allowlist), Origin policy as below, canonical `Last-Event-ID` parsed into the returned `SseRequest`. Bound the cursor against `hub.last_envelope_id()` before trusting it, or use the bounded forms below. |
+| `sse_check_request_head(head, allowed_origins, allowed_hosts)` / `sse_check_request_head_strict(...)` | Validate the SSE request head fail-closed (WS-handshake parity): 16 KiB / 64-header caps, no bare CR, a blank-line-terminated head, exact `GET <path> HTTP/1.1`, no obs-fold/trailing data/ambiguous path, no duplicate `Host`/`Origin`/`Cookie`/`Authorization`/`Last-Event-ID`, `Upgrade` refused, required valid `Host` (strict refuses an empty allowlist), Origin policy as below, canonical `Last-Event-ID` parsed into the returned `SseRequest`. Bound the cursor against `hub.last_envelope_id()` before trusting it, or use the bounded forms below. |
 | `sse_check_request_head_bounded(head, allowed_origins, allowed_hosts, hub.last_envelope_id())` / `sse_check_request_head_strict_bounded(...)` | As above, plus a `Last-Event-ID` ahead of issued envelope ids is refused, so the bound cannot be forgotten between validation and resume/ack use. |
 | `sse_response_headers(origin, allowed_origins)` | The `200 text/event-stream` head under the same Origin policy as the WebSocket handshake: an allowlist requires an exact Origin match (echoed in `Access-Control-Allow-Origin`, never `*`); no allowlist refuses any Origin. |
 | `sse_last_event_id(headers)` | Strict `Last-Event-ID` extraction: absent reads 0; duplicate/malformed/non-numeric, obs-folded, whitespace-before-colon, leading-zero and control-character shapes are errors, never a silent replay-everything reset; only the head is scanned (a cursor in the body is not a header). |
@@ -620,7 +618,7 @@ stats sends=2 queued=2 dropped=0 expired=1
 
 ```bash
 blood check
-blood test --release    # 152 tests
+blood test --release    # 144 tests
 cd examples && blood run     # example above
 cd examples && blood run --release -- bench   # 10k-connection benchmark
 ```
@@ -662,9 +660,7 @@ smoke; the 10,000-connection benchmark lives in `examples/`. The
 differential security tests cover client room/topic spoofing into
 resume replay, resume tenant/scope-downgrade withholding, offline
 presence invisibility, resume outbox caps, duplicate
-Cookie/Authorization handshake headers, ambiguous request paths
-(including dot-segment/encoded-separator forms) and per-tenant
-correlation-id duplicate suppression,
+Cookie/Authorization handshake headers and ambiguous request paths,
 consecutive-separator names, Disconnect-policy cut-off under a full
 global budget, past-grace presence, correlation-id burning by invalid
 publishes, normalized SSE Origin echo, and fan-out rate cost. The r3

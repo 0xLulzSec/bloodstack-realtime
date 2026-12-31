@@ -53,15 +53,12 @@ pub const SSE_DEFAULT_PARTIAL_TIMEOUT_MS: u64 = 30000
 // Hard ceiling for a caller-configured partial deadline; larger
 // values are clamped, never honored (0 = explicitly no deadline).
 pub const SSE_MAX_PARTIAL_TIMEOUT_MS: u64 = 3600000
-// Default idle deadline for a stream that goes silent
-// (SseParser.new / new_limited): three missed 30 s heartbeats.
-// The partial deadline alone never reaps a peer that sent one
-// complete block and then nothing, holding the connection (and
-// its hub outbox) open forever; heartbeat comments count as
-// activity, silence does not. Idle applies whether the buffer is
-// empty or holding a partial block: with both deadlines set, the
-// earlier one reaps (differential r10 pins this; the idle bound
-// is not empty-buffer-only).
+// Default idle deadline for a stream that goes silent with an
+// empty buffer (SseParser.new / new_limited): three missed 30 s
+// heartbeats. The partial deadline alone never reaps a peer that
+// sent one complete block and then nothing, holding the connection
+// (and its hub outbox) open forever; heartbeat comments count as
+// activity, silence does not.
 pub const SSE_DEFAULT_IDLE_TIMEOUT_MS: u64 = 90000
 // Hard ceiling for a caller-configured idle deadline; larger values
 // are clamped, never honored (0 = explicitly no idle deadline,
@@ -103,7 +100,7 @@ pub fn sse_encode(event: str, id: str, data: str) -> Result<str, str> {
     }
     // Split data into lines on \n, \r\n and lone \r. Copy whole
     // runs between delimiters: slicing one byte at a time
-    // (data[i..i+1]) cuts multi-byte UTF-8 sequences in half and
+    // cuts multi-byte UTF-8 sequences in half and
     // panics/corrupts on any non-ASCII payload. Delimiters are
     // ASCII, so run boundaries are always char boundaries.
     let start: u64 = 0
@@ -204,15 +201,10 @@ pub fn sse_retry(retry_ms: u64) -> Result<str, str> {
 // partial_deadline_ms(), and call expire_partial(now_ms) on it so a
 // peer that sends nothing more is reaped without waiting for a next
 // chunk. A separate idle deadline (90 s default) bounds silence
-// whether the buffer is empty or holding a partial block (the
-// earlier of the idle/partial deadlines reaps): any non-empty
-// chunk (event or heartbeat comment) is activity and resets it,
-// an empty chunk is a timer
+// with an empty buffer: any non-empty chunk (event or heartbeat
+// comment) is activity and resets it, an empty chunk is a timer
 // tick and does not, and a chunk arriving after the deadline does
-// not resurrect the stream. The first presented clock (chunk,
-// empty tick, or expire_idle check) arms the idle clock, so a peer
-// silent from connect is bounded from connect time once the
-// transport presents it. Schedule a timer at idle_deadline_ms()
+// not resurrect the stream. Schedule a timer at idle_deadline_ms()
 // and call expire_idle(now_ms) to reap a silent peer without
 // waiting for a next chunk. Clockless push() cannot enforce
 // either deadline: it stays allowed only while no clock has ever
@@ -339,31 +331,13 @@ priv fn SseParser.fail(mut p: SseParser, message: str) -> Result<Vec<SseEvent>, 
     .Err(message.clone())
 }
 
-// Present a clock: clamp regressions to the high-water mark.
+// Present a clock: clamp regressions to the high-water mark and
+// refuse implausible-future timestamps (shared rt_guard_clock), so
+// one u64::MAX cannot wedge the parser's deadlines at end of time.
 priv fn SseParser.guard_now(mut p: SseParser, now_ms: u64) -> u64 {
-    if now_ms > p.last_now_ms {
-        p.last_now_ms = now_ms
-        now_ms
-    } else {
-        p.last_now_ms
-    }
-}
-
-// Arm the idle clock at the first clock presentation. A peer that
-// is silent from connect (no chunk ever) otherwise never starts
-// the idle deadline: idle_deadline_ms() stays 0, no timer is
-// scheduled, and expire_idle can never reap it. The first presented
-// clock — a chunk, an empty timer tick, or an expire_idle check
-// at connect time — proves the stream existed then, so silence is
-// bounded from there. Arming only ever happens once; later empty
-// ticks and expire_idle checks still do not count as activity.
-// (expire_partial deliberately does not arm: a partial-deadline
-// probe must not stamp activity and break a clockless stream.)
-priv fn SseParser.arm_idle(mut p: SseParser, now_ms: u64) {
-    if !p.activity_started && p.idle_timeout_ms > 0 && now_ms > 0 {
-        p.last_activity_ms = now_ms
-        p.activity_started = true
-    }
+    let guarded = rt_guard_clock(p.last_now_ms, now_ms)
+    if guarded.1 { p.last_now_ms = guarded.0 }
+    guarded.0
 }
 
 priv fn SseParser.partial_expired(p: SseParser, now_ms: u64) -> bool {
@@ -394,9 +368,8 @@ pub fn SseParser.idle_limit_ms(p: SseParser) -> u64 {
 }
 
 // Instant at which the silent stream expires, for scheduling the
-// transport timer that calls expire_idle. 0 when no clock has
-// been presented yet (present the connect time via an empty
-// push_at tick or expire_idle to arm it) or no idle deadline is
+// transport timer that calls expire_idle. 0 when no chunk has
+// been presented with a clock yet or no idle deadline is
 // configured.
 pub fn SseParser.idle_deadline_ms(p: SseParser) -> u64 {
     if !p.activity_started || p.idle_timeout_ms == 0 {
@@ -418,16 +391,12 @@ priv fn SseParser.idle_expired(p: SseParser, now_ms: u64) -> bool {
 // Reap a stream silent past its idle deadline without waiting for
 // a next chunk: true when the deadline passed and the parser was
 // poisoned (close the connection; reset only on a fresh one).
-// False when no deadline is configured, the deadline has not
-// passed, or now_ms is 0. The first presented clock arms the idle
-// deadline (silent-from-connect peer); later checks never count
-// as activity.
+// False when no activity was ever stamped, no deadline is
+// configured, the deadline has not passed, or now_ms is 0.
+// Checking never counts as activity.
 pub fn SseParser.expire_idle(mut p: SseParser, now_ms: u64) -> bool {
     if p.poisoned || now_ms == 0 { return false }
     let now_ms = p.guard_now(now_ms)
-    // First presentation arms the clock (silent-from-connect peer);
-    // later checks never move it.
-    p.arm_idle(now_ms)
     if !p.idle_expired(now_ms) { return false }
     p.buffer = ""
     p.partial_started_at_ms = 0
@@ -436,17 +405,44 @@ pub fn SseParser.expire_idle(mut p: SseParser, now_ms: u64) -> bool {
     true
 }
 
+// Split a block into field lines on LF, CRLF and bare CR alike:
+// the SSE spec treats all three as line endings, so a bare CR
+// inside a block ("data: a\revent: forged") is a field boundary,
+// not data — parsing it as one line was a differential against
+// EventSource. Delimiters are ASCII, so run boundaries are always
+// char boundaries (no byte-slicing inside multi-byte UTF-8).
+fn sse_split_lines(block: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= block.len() { break }
+        let b = block.byte(i)
+        if b == 10 || b == 13 {
+            lines.push(block[start..i].clone())
+            i = i + 1
+            if b == 13 && i < block.len() && block.byte(i) == 10 {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if start < block.len() {
+        lines.push(block[start..block.len()].clone())
+    }
+    lines
+}
+
 fn sse_parse_block(block: str) -> Option<SseEvent> {
     let event = ""
     let id = ""
     let data = ""
     let has_data = false
+    let has_retry = false
     let retry_ms: u64 = 0
-    for raw_line in block.lines() {
-        let line = raw_line.clone()
-        if line.ends_with("\r") {
-            line = line[0..line.len() - 1].clone()
-        }
+    for line in sse_split_lines(block) {
         if line.is_empty() || line.starts_with(":") {
             continue
         }
@@ -491,11 +487,15 @@ fn sse_parse_block(block: str) -> Option<SseEvent> {
             }
             if digits && parsed <= SSE_MAX_RETRY_MS {
                 retry_ms = parsed
+                has_retry = true
             }
         }
         // Unknown fields are ignored, per the SSE specification.
     }
-    if !has_data && retry_ms == 0 {
+    // A retry-only block surfaces as an event carrying retry_ms
+    // (including an explicit retry: 0) so the caller can apply the
+    // reconnection delay; it is never silently dropped.
+    if !has_data && !has_retry {
         return .None
     }
     .Some(SseEvent {
@@ -574,11 +574,6 @@ pub fn SseParser.push_at(mut p: SseParser, chunk: str, now_ms: u64) -> Result<Ve
     if now_ms > 0 && !chunk.is_empty() {
         p.last_activity_ms = now_ms
         p.activity_started = true
-    } else if now_ms > 0 {
-        // Empty timer tick: not activity, but the first presented
-        // clock arms the idle deadline for a silent-from-connect
-        // peer (see arm_idle).
-        p.arm_idle(now_ms)
     }
     let was_partial = !p.buffer.is_empty()
     if now_ms == 0 && p.partial_timeout_ms > 0 && was_partial {
@@ -795,15 +790,9 @@ pub struct SseRequest {
 // parsers disagreeing on whose credential it is), a duplicate
 // Last-Event-ID, an obs-folded header, trailing data after the head,
 // or an ambiguous request path could all reach the stream handler
-// unchecked. An Upgrade header (or a Connection header naming the
-// Upgrade token) is refused outright: this endpoint is not a
-// WebSocket, and upgrade confusion between the two transports on
-// one route is exactly how auth checks get skipped. Body-framing
-// headers are refused at WS parity too (nonzero/duplicate
-// Content-Length, any Transfer-Encoding/Expect; a single canonical
-// Content-Length: 0 stays accepted), as are an HTAB, dot
-// segments, and percent-encoded separators/dots in the request
-// target.
+// unchecked. An Upgrade header is refused outright: this endpoint
+// is not a WebSocket, and upgrade confusion between the two
+// transports on one route is exactly how auth checks get skipped.
 //
 // Origin policy matches the handshake: a non-empty allowlist
 // requires an exact Origin match; an empty allowlist refuses any
@@ -894,10 +883,10 @@ fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts
     if request.len() != 3 || request[0] != "GET" {
         return .Err("sse request must be a GET")
     }
-    // Same ambiguous-path refusal as the WS handshake (dot
-    // segments and percent-encoded separators/dots included):
-    // see rt_ambiguous_request_path in ws.blood.
-    if rt_ambiguous_request_path(request[1]) {
+    if !request[1].starts_with("/")
+        || request[1].starts_with("//")
+        || request[1].contains("\\")
+        || request[1].contains("#") {
         return .Err("invalid request path")
     }
     if request[2] != "HTTP/1.1" {
@@ -941,29 +930,14 @@ fn sse_check_request_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts
         if name == "upgrade" {
             return .Err("upgrade header on sse request")
         }
-        // Half an upgrade is still upgrade confusion: a Connection
-        // header naming the Upgrade token (without an Upgrade
-        // header) is refused for the same reason.
-        if name == "connection"
-            && ws_header_has_token(value, "upgrade") {
-            return .Err("connection upgrade token on sse request")
-        }
         let critical = name == "host" || name == "origin"
             || name == "cookie" || name == "authorization"
-            || name == "last-event-id" || name == "connection"
-            || name == "content-length"
+            || name == "last-event-id"
         if critical {
             if rt_contains_str(seen, name) {
                 return .Err("duplicate request header: ${name}")
             }
             seen.push(name.clone())
-        }
-        // Same body-framing refusal as the WS handshake: the SSE
-        // GET has no body, so a nonzero/duplicate Content-Length
-        // or any Transfer-Encoding/Expect is a smuggling desync
-        // shape on an authenticated stream request.
-        if rt_body_framing_refused(name, value) {
-            return .Err("body framing header on sse request: ${name}")
         }
         if name == "host" { host = value.clone() }
         else if name == "origin" { origin = value.clone(); has_origin = true }

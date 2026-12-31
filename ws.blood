@@ -788,7 +788,7 @@ fn ws_split_host_port(value: str) -> (str, u64) {
             if !ok { return ("", 0) }
             i = i + 1
         }
-        host = value[0..close.to_u64() + 1].clone()
+        host = "[${inner}]"
         let rest = value[close.to_u64() + 1..value.len()]
         if !rest.is_empty() {
             if !rest.starts_with(":") { return ("", 0) }
@@ -941,11 +941,7 @@ fn ws_header_has_token(value: str, token: str) -> bool {
 // Sec-WebSocket-Version, Sec-WebSocket-Protocol), a required and
 // syntactically valid Host (allowlisted when allowed_hosts is
 // non-empty), Upgrade/Connection tokens, version 13, a well-formed
-// key, token subprotocols, no body-framing headers (a nonzero or
-// duplicate Content-Length, any Transfer-Encoding/Expect — the
-// upgrade GET has no body, so framing bytes after the blank line
-// would be frames to one parser and a smuggled request to
-// another) — and the Origin check that stops
+// key, token subprotocols — and the Origin check that stops
 // Cross-Site WebSocket Hijacking when auth rides on cookies:
 //
 //   - allowed_origins non-empty (browser deployment): Origin is
@@ -990,89 +986,6 @@ fn rt_head_has_bare_cr(headers: str) -> bool {
     false
 }
 
-// Body-framing headers on a bodyless GET (WS upgrade / SSE): a
-// Content-Length above zero, any Transfer-Encoding, or an Expect
-// (100-continue) means the bytes after the blank line are a request
-// body to one parser and WebSocket frames / the next pipelined
-// request to another — the classic request-smuggling desync, here
-// landing on an authenticated, cookie-bearing connection. Browsers
-// and EventSource never send them on these GETs. A single canonical
-// `Content-Length: 0` is unambiguous (no body bytes follow) and
-// stays accepted; duplicates are refused by the callers' critical-
-// header check, non-canonical spellings ("00", "+0", "0, 0") here.
-fn rt_body_framing_refused(name: str, value: str) -> bool {
-    if name == "transfer-encoding" || name == "expect" { return true }
-    if name == "content-length" && value != "0" { return true }
-    false
-}
-
-// Ambiguous request-target path forms must not reach caller
-// routing/authz, where a proxy may normalize them differently from
-// the app that checks a path prefix: "//host" is scheme-relative,
-// backslash is a separator on some stacks, a fragment never belongs
-// in a request target, an HTAB is a request-line separator to some
-// parsers, and dot segments ("/public/../private", "/./events",
-// the Tomcat "/..;x" matrix form) plus percent-encoded separators
-// or dots ("/public/%2e%2e/private", "/events/%2fadmin",
-// "/events/%5cadmin", an encoded NUL) are decoded before routing
-// by some stacks and after the authz prefix check by others.
-// Only the path part is judged: a query string may legitimately
-// carry "../" or "%2f", and ordinary percent-encoding
-// ("/events/room%20one") and dotted names ("/events/v1.2") stay
-// accepted. Shared by the WS handshake and the SSE request head.
-fn rt_ambiguous_request_path(path: str) -> bool {
-    if !path.starts_with("/") || path.starts_with("//")
-        || path.contains("\\") || path.contains("#")
-        || path.contains("\t") {
-        return true
-    }
-    let q = rt_find_byte(path, 63)
-    let path_part = if q >= 0 {
-        path[0..q.to_u64()].clone()
-    } else {
-        path.clone()
-    }
-    let lower = std.text.ascii_lower_str(path_part.clone())
-    if lower.contains("%2f") || lower.contains("%5c")
-        || lower.contains("%00") {
-        return true
-    }
-    for segment in path_part.split("/") {
-        // Decode %2e (either case) so ".%2e" / "%2e." / "%2e%2e"
-        // read as the dot segment a decoding stack would route.
-        let decoded = ""
-        let i: u64 = 0
-        loop {
-            if i >= segment.len() { break }
-            if segment.byte(i) == 37 && i + 2 < segment.len()
-                && segment.byte(i + 1) == 50
-                && (segment.byte(i + 2) == 101
-                    || segment.byte(i + 2) == 69) {
-                decoded.push(".")
-                i = i + 3
-            } else if segment.byte(i) < 128 {
-                decoded.push(segment[i..i + 1].clone())
-                i = i + 1
-            } else {
-                // Non-ASCII byte: never part of a dot segment, and
-                // slicing it alone could split a UTF-8 sequence.
-                decoded.push("x")
-                i = i + 1
-            }
-        }
-        // Matrix parameters: "..;x" is a dot segment to stacks
-        // that strip ";..." before routing.
-        let semi = rt_find_byte(decoded, 59)
-        let bare = if semi >= 0 {
-            decoded[0..semi.to_u64()].clone()
-        } else {
-            decoded.clone()
-        }
-        if bare == "." || bare == ".." { return true }
-    }
-    false
-}
-
 fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, require_host_allowlist: bool) -> Result<WsUpgrade, str> {
     if require_host_allowlist && allowed_hosts.is_empty() {
         return .Err("no host allowlist configured")
@@ -1108,10 +1021,15 @@ fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts:
     if request.len() != 3 || request[0] != "GET" {
         return .Err("websocket handshake must be a GET")
     }
-    // Ambiguous path forms (scheme-relative, backslash, fragment,
-    // HTAB, dot segments, percent-encoded separators/dots) must
-    // not reach caller routing/authz: see rt_ambiguous_request_path.
-    if rt_ambiguous_request_path(request[1]) {
+    if !request[1].starts_with("/") {
+        return .Err("invalid request path")
+    }
+    // Ambiguous path forms must not reach caller routing/authz,
+    // where a proxy may normalize them differently: "//host" is
+    // scheme-relative, backslash is a separator on some stacks,
+    // and a fragment never belongs in a request target.
+    if request[1].starts_with("//") || request[1].contains("\\")
+        || request[1].contains("#") {
         return .Err("invalid request path")
     }
     if request[2] != "HTTP/1.1" {
@@ -1175,15 +1093,11 @@ fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts:
             || name == "sec-websocket-protocol"
             || name == "sec-websocket-extensions"
             || name == "cookie" || name == "authorization"
-            || name == "content-length"
         if critical {
             if rt_contains_str(seen, name) {
                 return .Err("duplicate handshake header: ${name}")
             }
             seen.push(name.clone())
-        }
-        if rt_body_framing_refused(name, value) {
-            return .Err("body framing header on websocket handshake: ${name}")
         }
         if name == "host" { host = value.clone() }
         else if name == "origin" { origin = value.clone(); has_origin = true }

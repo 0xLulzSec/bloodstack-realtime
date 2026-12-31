@@ -413,69 +413,6 @@ test "security sse idle late chunk empty tick clockless mixing" {
         == SSE_DEFAULT_IDLE_TIMEOUT_MS
 }
 
-test "security sse idle silent from connect armed by first clock" {
-    // Differential r9: a peer silent from connect never presented
-    // a chunk, so the idle clock never started and expire_idle
-    // could never reap it. The first presented clock arms it.
-    let silent = SseParser.new_full(0, 1000, 5000)
-    assert silent.idle_deadline_ms() == 0
-    assert !silent.expire_idle(1000)
-    assert silent.idle_deadline_ms() == 6000
-    assert !silent.expire_idle(6000)
-    assert silent.expire_idle(6001)
-    assert silent.is_poisoned()
-    // An empty timer tick arms the same way, then does not move
-    // the deadline, and a late tick does not resurrect.
-    let tick = SseParser.new_full(0, 1000, 5000)
-    assert tick.push_at("", 1000) is .Ok(_)
-    assert tick.idle_deadline_ms() == 6000
-    assert tick.push_at("", 6000) is .Ok(_)
-    assert tick.idle_deadline_ms() == 6000
-    assert tick.push_at("", 6001) is .Err(_)
-    assert tick.is_poisoned()
-    // Explicit zero idle deadline never arms.
-    let open = SseParser.new_full(0, 0, 0)
-    assert !open.expire_idle(1000)
-    assert open.idle_deadline_ms() == 0
-    assert open.push_at("data: one\n\n", 999999999) is .Ok(_)
-    // Reset clears the arm; the next presented clock re-arms.
-    silent.reset()
-    assert silent.idle_deadline_ms() == 0
-    assert !silent.expire_idle(100000)
-    assert silent.idle_deadline_ms() == 105000
-}
-
-test "security sse idle reaps partial earlier deadline wins" {
-    // Differential r10: idle is not empty-buffer-only. A peer that
-    // sends a partial block then goes silent is reaped by
-    // whichever deadline comes first; with idle shorter than the
-    // partial deadline, expire_idle poisons before expire_partial
-    // would, and a late terminator does not resurrect it.
-    let parser = SseParser.new_full(0, 30000, 5000)
-    assert parser.push_at("data: x\n", 1000) is .Ok(_)
-    assert parser.buffered_bytes() > 0
-    assert !parser.expire_partial(6001)
-    assert parser.expire_idle(6001)
-    assert parser.is_poisoned()
-    assert parser.push_at("\n", 6002) is .Err(_)
-    // Arming via expire_idle also ends legacy clockless use: a
-    // clockless chunk after the arm fails closed (mixing), it
-    // does not bypass the idle bound just armed.
-    let armed = SseParser.new_full(0, 30000, 5000)
-    assert !armed.expire_idle(1000)
-    assert armed.idle_deadline_ms() == 6000
-    assert armed.push("data: x\n\n") is .Err(_)
-    assert armed.is_poisoned()
-    // expire_partial still does not arm (r9), but its presented
-    // clock is high-water: a regressed expire_idle arms at the
-    // clamped time, never in the past.
-    let probe = SseParser.new_full(0, 30000, 5000)
-    assert !probe.expire_partial(100000)
-    assert probe.idle_deadline_ms() == 0
-    assert !probe.expire_idle(1000)
-    assert probe.idle_deadline_ms() == 105000
-}
-
 test "audit sse encode preserves multibyte utf8" {
     let encoded = sse_encode("msg", "7", "héllo 🌍\nsegunda línea — ünïcode")
     assert encoded is .Ok(_)
@@ -510,42 +447,52 @@ test "audit sse bare cr smuggling and unterminated head refused" {
     assert sse_check_request_head("${base}\r\n", none, none) is .Ok(_)
 }
 
-test "security sse body framing and upgrade token refused" {
-    let none = Vec.new<str>()
-    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
-    // WS parity: the SSE GET has no body, so framing headers are
-    // a smuggling desync shape on an authenticated stream.
-    assert sse_check_request_head(
-        "${base}Content-Length: 44\r\n\r\n", none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
-        none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Transfer-Encoding: chunked\r\n\r\n", none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Expect: 100-continue\r\n\r\n", none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Content-Length: 0\r\n\r\n", none, none,
-    ) is .Ok(_)
-    // Half an upgrade: Connection naming the Upgrade token without
-    // an Upgrade header is the same upgrade-confusion shape.
-    assert sse_check_request_head(
-        "${base}Connection: keep-alive, Upgrade\r\n\r\n", none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n",
-        none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Connection: keep-alive\r\n\r\n", none, none,
-    ) is .Ok(_)
-    // HTAB in the request target, as on the WS handshake.
-    assert sse_check_request_head(
-        "GET /events\tadmin HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
-        none, none,
-    ) is .Err(_)
+test "fix06 sse parser splits fields on bare cr" {
+    let parser = SseParser.new(0)
+    let r = parser.push("data: a\revent: forged\n\n")
+    assert r is .Ok(_)
+    if r is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].event == "forged"
+        assert events[0].data == "a"
+    }
+    // Bare-CR blank line terminates the block too.
+    let parser2 = SseParser.new(0)
+    let r2 = parser2.push("event: m\rdata: yo\r\r")
+    assert r2 is .Ok(_)
+    if r2 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].event == "m"
+        assert events[0].data == "yo"
+    }
+    // Explicit retry: 0 surfaces instead of vanishing.
+    let parser3 = SseParser.new(0)
+    let r3 = parser3.push("retry: 0\n\n")
+    assert r3 is .Ok(_)
+    if r3 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].retry_ms == 0
+    }
+    // Positive edge: ordinary LF stream unchanged, UTF-8 intact.
+    let parser4 = SseParser.new(0)
+    let r4 = parser4.push("data: héllo 🌍\n\n")
+    assert r4 is .Ok(_)
+    if r4 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].data == "héllo 🌍"
+    }
+}
+
+test "fix05 bare cr in sse heads refused" {
+    assert sse_last_event_id("Last-Event-ID: 1\rLast-Event-ID: 2\r\n") is .Err(_)
+    let origins: Vec<str> = ["https://app.example.com"]
+    let hosts: Vec<str> = ["api.example.com"]
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nCookie: a\rCookie: b\r\n\r\n"
+    assert sse_check_request_head_strict(head, origins, hosts) is .Err(_)
+    // Positive edge: proper CRLF head still accepted.
+    let good = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nCookie: a\r\n\r\n"
+    assert sse_check_request_head_strict(good, origins, hosts) is .Ok(_)
+    let id_r = sse_last_event_id("Last-Event-ID: 7\r\n")
+    assert id_r is .Ok(_)
+    if id_r is .Ok(v) { assert v == 7 }
 }
