@@ -1,0 +1,350 @@
+namespace bloodstack_realtime
+
+fn w_bytes_eq(a: Vec<u8>, b: Vec<u8>) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        if a[i] != b[i] { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn w_filled(n: u64, byte: u8) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push(byte)
+        i = i + 1
+    }
+    out
+}
+
+fn w_ok(r: Result<Vec<u8>, str>) -> Vec<u8> {
+    match r { .Ok(v) => v.clone(), .Err(_) => Vec.new<u8>() }
+}
+
+test "rfc6455 unmasked text frame hello" {
+    let frame = ws_encode_text("Hello")
+    assert w_bytes_eq(frame, [129, 5, 72, 101, 108, 108, 111])
+    let decoded = ws_decode_server_frame(frame, 0)
+    assert decoded.status == "ok"
+    assert decoded.consumed == 7
+    if decoded.frame is .Some(f) {
+        assert f.fin && f.opcode == WS_OP_TEXT && !f.masked
+        let text = ws_frame_text(f)
+        assert text is .Ok(_)
+        if text is .Ok(v) { assert v == "Hello" }
+    }
+}
+
+test "rfc6455 masked text frame hello" {
+    let frame_r = ws_encode_text_masked("Hello", [55, 250, 33, 61])
+    assert frame_r is .Ok(_)
+    let frame = w_ok(frame_r)
+    assert w_bytes_eq(frame, [129, 133, 55, 250, 33, 61, 127, 159, 77, 81, 88])
+    let decoded = ws_decode_client_frame(frame, 0)
+    assert decoded.status == "ok" && decoded.consumed == 11
+    if decoded.frame is .Some(f) {
+        assert f.masked
+        let text = ws_frame_text(f)
+        if text is .Ok(v) { assert v == "Hello" }
+    }
+}
+
+test "length tiers 125 126 65535 65536" {
+    let f125 = ws_encode_binary(w_filled(125, 65))
+    assert f125[1] == 125 && f125.len() == 127
+    let f126 = ws_encode_binary(w_filled(126, 65))
+    assert f126[1] == 126 && f126[2] == 0 && f126[3] == 126
+    let f65535 = ws_encode_binary(w_filled(65535, 66))
+    assert f65535[1] == 126 && f65535[2] == 255 && f65535[3] == 255
+    let f65536 = ws_encode_binary(w_filled(65536, 67))
+    assert f65536[1] == 127
+    assert f65536[2] == 0 && f65536[7] == 1 && f65536[8] == 0 && f65536[9] == 0
+    for frame in [f125, f126, f65535, f65536.clone()] {
+        let decoded = ws_decode_server_frame(frame, 0)
+        assert decoded.status == "ok"
+        assert decoded.consumed == frame.len()
+    }
+    let big = ws_decode_server_frame(f65536, 0)
+    if big.frame is .Some(f) { assert f.payload.len() == 65536 }
+}
+
+test "incomplete frames consume nothing" {
+    assert ws_decode_server_frame(Vec.new<u8>(), 0).status == "incomplete"
+    assert ws_decode_server_frame([129], 0).status == "incomplete"
+    // Extended length announced but not yet arrived.
+    assert ws_decode_server_frame([130, 126, 1], 0).status == "incomplete"
+    assert ws_decode_server_frame([130, 127, 0, 0, 0], 0).status == "incomplete"
+    // Mask key truncated.
+    assert ws_decode_client_frame([129, 133, 55, 250], 0).status == "incomplete"
+    // Payload truncated.
+    assert ws_decode_server_frame([129, 5, 72, 101], 0).status == "incomplete"
+    let d = ws_decode_server_frame([129, 5, 72], 0)
+    assert d.consumed == 0 && d.frame is .None
+}
+
+test "streaming consumed leaves remainder" {
+    let stream = ws_encode_text("one")
+    for b in ws_encode_text("two") { stream.push(b) }
+    let first = ws_decode_server_frame(stream, 0)
+    assert first.status == "ok"
+    let rest = stream.slice(first.consumed, stream.len())
+    let second = ws_decode_server_frame(rest, 0)
+    assert second.status == "ok"
+    if second.frame is .Some(f) {
+        let text = ws_frame_text(f)
+        if text is .Ok(v) { assert v == "two" }
+    }
+}
+
+test "mask modes are enforced" {
+    let unmasked = ws_encode_text("hi")
+    assert ws_decode_client_frame(unmasked, 0).status == "error"
+    assert ws_decode_server_frame(unmasked, 0).status == "ok"
+    let masked = w_ok(ws_encode_text_masked("hi", [1, 2, 3, 4]))
+    assert ws_decode_server_frame(masked, 0).status == "error"
+    assert ws_decode_client_frame(masked, 0).status == "ok"
+    assert ws_decode_frame(masked, 0, WS_MASK_ANY).status == "ok"
+    assert ws_decode_frame(unmasked, 0, WS_MASK_ANY).status == "ok"
+}
+
+test "protocol violations fail closed" {
+    // RSV1 set.
+    assert ws_decode_server_frame([193, 0], 0).status == "error"
+    // Unknown opcode 3 and reserved control opcode 11.
+    assert ws_decode_server_frame([131, 0], 0).status == "error"
+    assert ws_decode_server_frame([139, 0], 0).status == "error"
+    // Fragmented ping.
+    assert ws_decode_server_frame([9, 0], 0).status == "error"
+    // Control payload over 125 via extended length.
+    assert ws_decode_server_frame([137, 126, 0, 126], 0).status == "error"
+    // Non-minimal length: 126 form carrying 5.
+    assert ws_decode_server_frame([130, 126, 0, 5, 1, 2, 3, 4, 5], 0).status == "error"
+    // Non-minimal length: 127 form carrying 100.
+    assert ws_decode_server_frame(
+        [130, 127, 0, 0, 0, 0, 0, 0, 0, 100], 0,
+    ).status == "error"
+    // 64-bit length with the high bit set.
+    assert ws_decode_server_frame(
+        [130, 127, 128, 0, 0, 0, 0, 0, 0, 0], 0,
+    ).status == "error"
+    // Declared payload above the caller's cap: error from the header.
+    assert ws_decode_server_frame([130, 126, 4, 0], 512).status == "error"
+    // Encode side refuses the same shapes.
+    assert ws_encode_frame(true, 3, Vec.new<u8>(), Vec.new<u8>()) is .Err(_)
+    assert ws_encode_frame(false, WS_OP_PING, Vec.new<u8>(), Vec.new<u8>()) is .Err(_)
+    assert ws_encode_ping(w_filled(126, 65)) is .Err(_)
+    assert ws_encode_text_masked("hi", [1, 2, 3]) is .Err(_)
+}
+
+test "ping pong and close handling" {
+    let ping = w_ok(ws_encode_ping(std.bytes.of_str("abc")))
+    let decoded = ws_decode_server_frame(ping, 0)
+    assert decoded.status == "ok"
+    if decoded.frame is .Some(f) {
+        let pong = w_ok(ws_pong_for(f))
+        assert pong[0] == 138
+        let back = ws_decode_server_frame(pong, 0)
+        if back.frame is .Some(p) {
+            assert p.opcode == WS_OP_PONG
+            assert w_bytes_eq(p.payload, std.bytes.of_str("abc"))
+        }
+    }
+    let close = w_ok(ws_encode_close(1000, "bye"))
+    let close_decoded = ws_decode_server_frame(close, 0)
+    if close_decoded.frame is .Some(f) {
+        let parsed = ws_parse_close(f.payload)
+        assert parsed is .Ok(_)
+        if parsed is .Ok(v) {
+            assert v.code == 1000 && v.reason == "bye"
+        }
+    }
+    let empty = ws_parse_close(Vec.new<u8>())
+    if empty is .Ok(v) { assert v.code == 1005 }
+    assert ws_parse_close([3]) is .Err(_)
+    assert ws_parse_close([3, 237]) is .Err(_)
+    assert ws_valid_close_code(1000)
+    assert ws_valid_close_code(1012)
+    assert !ws_valid_close_code(1005)
+    assert !ws_valid_close_code(1006)
+    assert !ws_valid_close_code(999)
+    assert ws_valid_close_code(4000)
+    assert !ws_valid_close_code(5000)
+    assert ws_encode_close(1005, "") is .Err(_)
+    assert ws_encode_close(1000, t_repeat("x", 124)) is .Err(_)
+}
+
+test "binary masked round trip and mask inverse" {
+    let payload: Vec<u8> = [0, 1, 2, 250, 255, 0, 99]
+    let frame = w_ok(ws_encode_binary_masked(payload, [9, 8, 7, 6]))
+    let decoded = ws_decode_client_frame(frame, 0)
+    assert decoded.status == "ok"
+    if decoded.frame is .Some(f) {
+        assert f.opcode == WS_OP_BINARY
+        assert w_bytes_eq(f.payload, payload)
+    }
+    let masked = w_ok(ws_apply_mask(payload, [9, 8, 7, 6]))
+    let restored = w_ok(ws_apply_mask(masked, [9, 8, 7, 6]))
+    assert w_bytes_eq(restored, payload)
+    assert ws_apply_mask(payload, [1, 2]) is .Err(_)
+}
+
+test "fragmentation reassembly with interleaved ping" {
+    let r = WsReassembler.new(0)
+    // "héllo" split inside the two-byte é.
+    let full = std.bytes.of_str("héllo")
+    let first = WsFrame {
+        fin: false,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: full.slice(0, 2),
+    }
+    let step1 = r.push(first)
+    assert step1 is .Ok(_)
+    if step1 is .Ok(v) { assert v is .None }
+    assert r.in_fragment()
+    let ping = WsFrame {
+        fin: true,
+        opcode: WS_OP_PING,
+        masked: false,
+        payload: std.bytes.of_str("hb"),
+    }
+    let step2 = r.push(ping)
+    if step2 is .Ok(v) {
+        assert v is .Some(_)
+        if v is .Some(msg) { assert msg.opcode == WS_OP_PING }
+    }
+    let last = WsFrame {
+        fin: true,
+        opcode: WS_OP_CONTINUATION,
+        masked: false,
+        payload: full.slice(2, full.len()),
+    }
+    let step3 = r.push(last)
+    if step3 is .Ok(v) {
+        assert v is .Some(_)
+        if v is .Some(msg) {
+            assert msg.opcode == WS_OP_TEXT
+            assert msg.text == "héllo"
+        }
+    }
+    assert !r.in_fragment()
+}
+
+test "reassembler protocol errors" {
+    let r = WsReassembler.new(4)
+    let stray = WsFrame {
+        fin: true,
+        opcode: WS_OP_CONTINUATION,
+        masked: false,
+        payload: [65],
+    }
+    assert r.push(stray) is .Err(_)
+    let start = WsFrame {
+        fin: false,
+        opcode: WS_OP_BINARY,
+        masked: false,
+        payload: [1, 2, 3],
+    }
+    assert r.push(start) is .Ok(_)
+    let clash = WsFrame {
+        fin: true,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: [65],
+    }
+    assert r.push(clash) is .Err(_)
+    let over = WsFrame {
+        fin: true,
+        opcode: WS_OP_CONTINUATION,
+        masked: false,
+        payload: [4, 5],
+    }
+    assert r.push(over) is .Err(_)
+    // Invalid UTF-8 in a complete text message.
+    let r2 = WsReassembler.new(0)
+    let bad = WsFrame {
+        fin: true,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: [255, 254],
+    }
+    assert r2.push(bad) is .Err(_)
+    // Close with a reserved code is refused by the reassembler.
+    let bad_close = WsFrame {
+        fin: true,
+        opcode: WS_OP_CLOSE,
+        masked: false,
+        payload: [3, 237],
+    }
+    assert r2.push(bad_close) is .Err(_)
+}
+
+test "handshake accept key rfc vector" {
+    let accept = ws_accept_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert accept is .Ok(_)
+    if accept is .Ok(v) { assert v == "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=" }
+    assert ws_valid_client_key("dGhlIHNhbXBsZSBub25jZQ==")
+    assert !ws_valid_client_key("not base64!!")
+    assert !ws_valid_client_key("aGk=")
+    assert ws_accept_key("aGk=") is .Err(_)
+    let response = ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "chat")
+    assert response is .Ok(_)
+    if response is .Ok(v) {
+        assert v.starts_with("HTTP/1.1 101 Switching Protocols\r\n")
+        assert v.contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n")
+        assert v.contains("Sec-WebSocket-Protocol: chat\r\n")
+        assert v.ends_with("\r\n\r\n")
+    }
+    let plain = ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "")
+    if plain is .Ok(v) { assert !v.contains("Sec-WebSocket-Protocol") }
+    assert ws_handshake_response("dGhlIHNhbXBsZSBub25jZQ==", "bad token") is .Err(_)
+}
+
+test "upgrade request validation" {
+    let good = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    let key = ws_check_upgrade_request(good)
+    assert key is .Ok(_)
+    if key is .Ok(v) { assert v == "dGhlIHNhbXBsZSBub25jZQ==" }
+    // Header names and tokens are case-insensitive.
+    let lower = "GET / HTTP/1.1\nupgrade: WebSocket\nconnection: upgrade\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\nsec-websocket-version: 13\n"
+    assert ws_check_upgrade_request(lower) is .Ok(_)
+    assert ws_check_upgrade_request("POST / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 12\r\n") is .Err(_)
+    assert ws_check_upgrade_request("GET / HTTP/1.1\r\nUpgrade: h2c\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n") is .Err(_)
+    assert ws_check_upgrade_request("") is .Err(_)
+}
+
+test "frame text validation" {
+    let binary = WsFrame {
+        fin: true,
+        opcode: WS_OP_BINARY,
+        masked: false,
+        payload: [65],
+    }
+    assert ws_frame_text(binary) is .Err(_)
+    let fragment = WsFrame {
+        fin: false,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: [65],
+    }
+    assert ws_frame_text(fragment) is .Err(_)
+    let invalid = WsFrame {
+        fin: true,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: [195, 40],
+    }
+    assert ws_frame_text(invalid) is .Err(_)
+    assert ws_opcode_name(WS_OP_PING) == "ping"
+    assert ws_opcode_name(7) == "unknown"
+    assert ws_is_control(WS_OP_CLOSE)
+    assert !ws_is_control(WS_OP_TEXT)
+}

@@ -1,0 +1,474 @@
+namespace bloodstack_realtime
+
+fn t_id(r: Result<u64, str>) -> u64 {
+    match r { .Ok(v) => v, .Err(_) => 0 }
+}
+
+fn t_delivery(r: Result<Delivery, str>) -> Delivery {
+    match r {
+        .Ok(d) => d.clone(),
+        .Err(_) => Delivery {
+            envelope_id: 0,
+            targeted: 0,
+            queued: 0,
+            dropped: 0,
+            coalesced: 0,
+            disconnected: Vec.new<u64>(),
+        },
+    }
+}
+
+fn t_bool(r: Result<bool, str>) -> bool {
+    match r { .Ok(v) => v, .Err(_) => false }
+}
+
+fn t_repeat(s: str, n: u64) -> str {
+    let out = ""
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        out.push(s)
+        i = i + 1
+    }
+    out
+}
+
+fn t_small_config(policy: BackpressurePolicy, max_messages: u64, max_bytes: u64) -> Config {
+    let cfg = default_config()
+    cfg.policy = policy
+    cfg.outbox_max_messages = max_messages
+    cfg.outbox_max_bytes = max_bytes
+    cfg
+}
+
+test "connect assigns ids and emits presence events" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect("ana", 1000))
+    let b = t_id(hub.connect("budi", 1000))
+    assert a == 1 && b == 2
+    assert hub.connection_count() == 2
+    assert hub.is_connected(a)
+    assert !hub.is_connected(99)
+    let snap = hub.connection(a)
+    assert snap is .Some(_)
+    let events = hub.drain_events(0)
+    assert events.len() == 2
+    assert events[0].kind == "connected" && events[0].user == "ana"
+    assert hub.pending_events() == 0
+    assert hub.disconnect(a, 2000, "bye")
+    assert !hub.disconnect(a, 2000, "bye")
+    assert hub.connection_count() == 1
+    let after = hub.drain_events(0)
+    assert after.len() == 1 && after[0].kind == "disconnected"
+    assert after[0].status == "bye"
+}
+
+test "invalid user and connection limit are refused" {
+    let cfg = default_config()
+    cfg.max_connections = 1
+    let hub = Hub.with_config(cfg)
+    assert hub.connect("", 0) is .Err(_)
+    assert hub.connect("bad\nuser", 0) is .Err(_)
+    assert t_id(hub.connect("ana", 0)) == 1
+    assert hub.connect("budi", 0) is .Err(_)
+}
+
+test "rooms create join leave capacity and close" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect("ana", 100))
+    let b = t_id(hub.connect("budi", 100))
+    let c = t_id(hub.connect("citra", 100))
+    assert t_bool(hub.create_room("chat:42", 2, 100))
+    assert !t_bool(hub.create_room("chat:42", 2, 100))
+    assert t_bool(hub.join(a, "chat:42", 100))
+    assert !t_bool(hub.join(a, "chat:42", 100))
+    assert t_bool(hub.join(b, "chat:42", 100))
+    assert hub.join(c, "chat:42", 100) is .Err(_)
+    assert hub.room_member_count("chat:42") == 2
+    assert hub.is_member(a, "chat:42")
+    // Join auto-creates with default capacity.
+    assert t_bool(hub.join(c, "lobby", 100))
+    assert hub.room_count() == 2
+    assert hub.leave(a, "chat:42", 200)
+    assert !hub.leave(a, "chat:42", 200)
+    assert hub.room_member_count("chat:42") == 1
+    assert hub.close_room("chat:42", 300)
+    assert !hub.close_room("chat:42", 300)
+    assert !hub.is_member(b, "chat:42")
+    assert hub.room("chat:42") is .None
+    let kinds = Vec.new<str>()
+    for e in hub.drain_events(0) { kinds.push(e.kind.clone()) }
+    assert kinds.len() > 0
+}
+
+test "room limit and invalid names" {
+    let cfg = default_config()
+    cfg.max_rooms = 1
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect("ana", 0))
+    assert hub.create_room("bad room!", 0, 0) is .Err(_)
+    assert hub.create_room("-ok_name:1.2", 0, 0) is .Ok(_)
+    assert hub.join(a, "second", 0) is .Err(_)
+    assert hub.join(99, "-ok_name:1.2", 0) is .Err(_)
+    assert valid_name("chat:42")
+    assert !valid_name(":chat")
+    assert !valid_name("chat:")
+    assert !valid_name("")
+}
+
+test "presence aggregates devices and status rank" {
+    let hub = Hub.new()
+    let phone = t_id(hub.connect("ana", 100))
+    let laptop = t_id(hub.connect("ana", 200))
+    let budi = t_id(hub.connect("budi", 200))
+    let _ = hub.join(phone, "room1", 200)
+    let _ = hub.join(laptop, "room1", 200)
+    let _ = hub.join(budi, "room1", 200)
+    assert t_bool(hub.set_status(phone, .Away, 300))
+    // Laptop is still online, so Ana reads online overall.
+    let p = hub.presence_of("ana")
+    assert p is .Some(_)
+    if p is .Some(v) {
+        assert v.status is .Online
+        assert v.connections.len() == 2
+        assert v.rooms.len() == 1
+        assert v.last_seen_ms == 300
+    }
+    assert hub.presence("room1").len() == 2
+    assert hub.online_users("room1").len() == 2
+    assert hub.is_online("ana")
+    assert !hub.is_online("nobody")
+    assert hub.presence_of("nobody") is .None
+    assert hub.set_status(99, .Busy, 300) is .Err(_)
+    let _ = hub.drain_events(0)
+    assert t_bool(hub.set_status(budi, .Busy, 400))
+    assert !t_bool(hub.set_status(budi, .Busy, 500))
+    let events = hub.drain_events(0)
+    assert events.len() == 1 && events[0].kind == "status_changed"
+    assert events[0].status == "busy"
+}
+
+test "broadcast except drain peek and clear" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect("ana", 100))
+    let b = t_id(hub.connect("budi", 100))
+    let c = t_id(hub.connect("citra", 100))
+    let d = t_delivery(hub.broadcast_except(a, envelope("notice", "hi"), 1000))
+    assert d.targeted == 2 && d.queued == 2 && d.dropped == 0
+    assert hub.outbox_len(a) == 0
+    assert hub.outbox_len(b) == 1
+    assert hub.outbox_bytes(b) > 0
+    let peeked = hub.peek(b, 0)
+    assert peeked.len() == 1 && peeked[0].payload == "hi"
+    assert peeked[0].ts_ms == 1000
+    assert hub.outbox_len(b) == 1
+    let drained = hub.drain(b, 0)
+    assert drained.len() == 1 && hub.outbox_len(b) == 0
+    assert hub.outbox_bytes(b) == 0
+    assert hub.clear_outbox(c) == 1
+    assert hub.clear_outbox(c) == 0
+    let all = t_delivery(hub.broadcast(envelope("notice", "all"), 1001))
+    assert all.targeted == 3
+    assert hub.drain(a, 1).len() == 1
+}
+
+test "room broadcast sets room sequence and excludes sender" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect("ana", 0))
+    let b = t_id(hub.connect("budi", 0))
+    let _ = hub.join(a, "r", 0)
+    let _ = hub.join(b, "r", 0)
+    let d1 = t_delivery(hub.broadcast_room_except("r", a, envelope("chat.message", "one"), 10))
+    let d2 = t_delivery(hub.broadcast_room("r", envelope("chat.message", "two"), 11))
+    assert d1.targeted == 1 && d2.targeted == 2
+    assert d2.envelope_id == d1.envelope_id + 1
+    let got = hub.drain(b, 0)
+    assert got.len() == 2
+    assert got[0].room == "r" && got[0].payload == "one"
+    assert got[1].id == got[0].id + 1
+    assert hub.broadcast_room("nope", envelope("x", "y"), 0) is .Err(_)
+}
+
+test "send to connection and user fan out to devices" {
+    let hub = Hub.new()
+    let phone = t_id(hub.connect("ana", 0))
+    let laptop = t_id(hub.connect("ana", 0))
+    let _ = t_id(hub.connect("budi", 0))
+    let d = t_delivery(hub.send_to_user("ana", envelope("dm", "hi"), 5))
+    assert d.targeted == 2 && d.queued == 2
+    assert hub.outbox_len(phone) == 1 && hub.outbox_len(laptop) == 1
+    let one = t_delivery(hub.send_to(phone, envelope("dm", "only"), 6))
+    assert one.targeted == 1
+    assert hub.send_to(99, envelope("dm", "x"), 6) is .Err(_)
+    let none = t_delivery(hub.send_to_user("ghost", envelope("dm", "x"), 6))
+    assert none.targeted == 0 && none.queued == 0
+}
+
+test "topic pattern matching table" {
+    assert topic_matches("chat.42.messages", "chat.42.messages")
+    assert topic_matches("chat.*.messages", "chat.42.messages")
+    assert !topic_matches("chat.*.messages", "chat.42.threads.messages")
+    assert !topic_matches("chat.*", "chat.42.messages")
+    assert topic_matches("chat.#", "chat.42.messages")
+    assert topic_matches("chat.#", "chat")
+    assert topic_matches("#", "anything.at.all")
+    assert topic_matches("*", "single")
+    assert !topic_matches("*", "two.parts")
+    assert !topic_matches("chat.#.x", "chat.a.x")
+    assert !valid_pattern("chat.#.x")
+    assert !valid_pattern("chat..x")
+    assert !valid_pattern("chat.wo*")
+    assert valid_pattern("chat.*.#")
+    assert valid_topic("a-b_c.d9")
+    assert !valid_topic("a.*")
+    assert !valid_topic("")
+    assert !valid_topic(".a")
+}
+
+test "subscribe unsubscribe limits and dedup" {
+    let cfg = default_config()
+    cfg.max_subscriptions_per_connection = 2
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect("ana", 0))
+    let b = t_id(hub.connect("budi", 0))
+    assert t_bool(hub.subscribe(a, "chat.#"))
+    assert !t_bool(hub.subscribe(a, "chat.#"))
+    assert t_bool(hub.subscribe(a, "chat.*.messages"))
+    assert hub.subscribe(a, "extra.#") is .Err(_)
+    assert hub.subscribe(a, "bad..pattern") is .Err(_)
+    assert t_bool(hub.subscribe(b, "chat.42.messages"))
+    // Ana matches through two patterns but is listed once.
+    assert hub.subscriber_count("chat.42.messages") == 2
+    assert hub.unsubscribe(a, "chat.#")
+    assert !hub.unsubscribe(a, "chat.#")
+    assert hub.subscriptions(a).len() == 1
+    assert hub.subscriber_count("chat.42.messages") == 2
+    assert hub.subscriber_count("chat.42.presence") == 0
+}
+
+test "publish and publish from fill sender" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect("ana", 0))
+    let b = t_id(hub.connect("budi", 0))
+    let _ = hub.subscribe(a, "news.#")
+    let _ = hub.subscribe(b, "news.tech")
+    let d = t_delivery(hub.publish_from(a, "news.tech", envelope("story", "s1"), 50))
+    assert d.targeted == 2
+    let got = hub.drain(b, 0)
+    assert got[0].topic == "news.tech"
+    assert got[0].from_connection == a
+    assert got[0].from_user == "ana"
+    assert hub.publish("bad..topic", envelope("story", "x"), 50) is .Err(_)
+    assert hub.publish_from(99, "news.tech", envelope("story", "x"), 50) is .Err(_)
+}
+
+test "envelope json round trip with escapes and unicode" {
+    let e = envelope_with_correlation(
+        envelope_in_room("chat.message", "chat:42", "halo \"dunia\"\nbaris\\kedua é😀"),
+        "corr-1",
+    )
+    e.id = 7
+    e.from_connection = 3
+    e.from_user = "ana"
+    e.ts_ms = 123456
+    let wire = encode_envelope(e)
+    let back_r = decode_envelope(wire)
+    assert back_r is .Ok(_)
+    if back_r is .Ok(back) {
+        assert back.id == 7
+        assert back.event == "chat.message"
+        assert back.room == "chat:42"
+        assert back.payload == e.payload
+        assert back.correlation_id == "corr-1"
+        assert back.ts_ms == 123456
+        assert encode_envelope(back) == wire
+    }
+    // Surrogate-pair escape decodes to the same emoji.
+    let esc = decode_envelope("{\"v\":1,\"event\":\"x\",\"payload\":\"\\ud83d\\ude00\"}")
+    assert esc is .Ok(_)
+    if esc is .Ok(v) { assert v.payload == "😀" }
+    // Whitespace and key order are tolerated.
+    let shuffled = decode_envelope(" { \"payload\" : \"p\" , \"event\" : \"x\" , \"v\" : 1 } ")
+    assert shuffled is .Ok(_)
+}
+
+test "envelope decode is strict" {
+    assert decode_envelope("") is .Err(_)
+    assert decode_envelope("{}") is .Err(_)
+    assert decode_envelope("{\"v\":2,\"event\":\"x\"}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"x\",\"nope\":1}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"v\":1,\"event\":\"x\"}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"x\"} extra") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"bad event\"}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"x\",\"payload\":\"\\q\"}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"x\",\"payload\":\"\\ud83d\"}") is .Err(_)
+    assert decode_envelope("{\"v\":01,\"event\":\"x\"}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":5}") is .Err(_)
+    assert decode_envelope("{\"v\":1,\"event\":\"x\",\"topic\":\"a.*\"}") is .Err(_)
+}
+
+test "envelope validation on send" {
+    let cfg = default_config()
+    cfg.max_payload_bytes = 4
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect("ana", 0))
+    assert hub.send_to(a, envelope("ok", "12345"), 0) is .Err(_)
+    assert hub.send_to(a, envelope("bad event", "x"), 0) is .Err(_)
+    assert hub.send_to(a, envelope("ok", "1234"), 0) is .Ok(_)
+}
+
+test "backpressure drop oldest evicts head" {
+    let hub = Hub.with_config(t_small_config(.DropOldest, 2, 100000))
+    let a = t_id(hub.connect("ana", 0))
+    let _ = hub.send_to(a, envelope("m", "1"), 0)
+    let _ = hub.send_to(a, envelope("m", "2"), 0)
+    let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
+    assert d.queued == 1 && d.dropped == 1
+    let got = hub.drain(a, 0)
+    assert got.len() == 2
+    assert got[0].payload == "2" && got[1].payload == "3"
+}
+
+test "backpressure drop newest keeps head" {
+    let hub = Hub.with_config(t_small_config(.DropNewest, 2, 100000))
+    let a = t_id(hub.connect("ana", 0))
+    let _ = hub.send_to(a, envelope("m", "1"), 0)
+    let _ = hub.send_to(a, envelope("m", "2"), 0)
+    let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
+    assert d.queued == 0 && d.dropped == 1
+    let got = hub.drain(a, 0)
+    assert got[0].payload == "1" && got[1].payload == "2"
+}
+
+test "backpressure coalesce latest replaces same stream" {
+    let hub = Hub.with_config(t_small_config(.CoalesceLatest, 2, 100000))
+    let a = t_id(hub.connect("ana", 0))
+    let _ = hub.send_to(a, envelope_in_room("typing", "r", "ana typing"), 0)
+    let _ = hub.send_to(a, envelope("chat.message", "hello"), 0)
+    let d = t_delivery(hub.send_to(a, envelope_in_room("typing", "r", "ana still typing"), 1))
+    assert d.coalesced == 1 && d.queued == 0 && d.dropped == 0
+    let got = hub.peek(a, 0)
+    assert got.len() == 2
+    assert got[0].payload == "ana still typing"
+    // No queued envelope for a different stream: dropped.
+    let d2 = t_delivery(hub.send_to(a, envelope("presence", "away"), 2))
+    assert d2.dropped == 1 && d2.coalesced == 0
+}
+
+test "backpressure disconnect cuts off slow consumer" {
+    let hub = Hub.with_config(t_small_config(.Disconnect, 1, 100000))
+    let slow = t_id(hub.connect("slow", 0))
+    let fast = t_id(hub.connect("fast", 0))
+    let _ = hub.join(slow, "r", 0)
+    let _ = hub.join(fast, "r", 0)
+    let _ = hub.drain_events(0)
+    let _ = hub.broadcast_room("r", envelope("m", "1"), 0)
+    let _ = hub.drain(fast, 0)
+    let d = t_delivery(hub.broadcast_room("r", envelope("m", "2"), 1))
+    assert d.disconnected.len() == 1 && d.disconnected[0] == slow
+    assert d.queued == 1
+    assert !hub.is_connected(slow)
+    assert hub.connection_count() == 1
+    assert hub.room_member_count("r") == 1
+    let snap = hub.connection(slow)
+    assert snap is .Some(_)
+    if snap is .Some(v) {
+        assert v.closed && v.close_reason == "slow_consumer"
+        assert v.outbox_messages == 0
+    }
+    let kinds = Vec.new<str>()
+    for e in hub.drain_events(0) { kinds.push(e.kind.clone()) }
+    assert kinds.len() == 2
+    assert kinds[1] == "slow_consumer"
+    // Caller closes the transport and forgets the record.
+    assert hub.disconnect(slow, 2, "closed")
+    assert hub.connection(slow) is .None
+    assert hub.stats().disconnected_total == 1
+}
+
+test "backpressure byte cap and oversize envelope" {
+    // Each envelope encodes to well over 50 bytes; cap fits exactly one.
+    let probe = envelope("m", t_repeat("x", 10))
+    let size = envelope_size(probe)
+    let hub = Hub.with_config(t_small_config(.DropOldest, 100, size))
+    let a = t_id(hub.connect("ana", 0))
+    let _ = hub.send_to(a, envelope("m", t_repeat("x", 10)), 0)
+    let d = t_delivery(hub.send_to(a, envelope("m", t_repeat("y", 10)), 0))
+    assert d.queued == 1 && d.dropped == 1
+    assert hub.outbox_len(a) == 1
+    // An envelope larger than the whole byte cap can never queue.
+    let big = t_delivery(hub.send_to(a, envelope("m", t_repeat("z", 500)), 0))
+    assert big.queued == 0 && big.dropped == 1
+    assert hub.outbox_len(a) == 1
+}
+
+test "heartbeat due pings touch deadline and sweep" {
+    let cfg = default_config()
+    cfg.heartbeat_interval_ms = 1000
+    cfg.heartbeat_timeout_ms = 3000
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect("ana", 0))
+    let b = t_id(hub.connect("budi", 0))
+    let _ = hub.join(a, "r", 0)
+    let _ = hub.join(b, "r", 0)
+    assert hub.due_pings(500).len() == 0
+    assert hub.due_pings(1000).len() == 2
+    assert hub.mark_ping_sent(a, 1000)
+    assert hub.due_pings(1500).len() == 1
+    assert hub.touch(a, 2000)
+    let deadline = hub.heartbeat_deadline(a)
+    assert deadline is .Some(_)
+    if deadline is .Some(v) { assert v == 5000 }
+    // Budi silent since 0 expires after 3000; Ana seen at 2000 stays.
+    let expired = hub.sweep(3001)
+    assert expired.len() == 1 && expired[0] == b
+    assert hub.connection_count() == 1
+    assert hub.online_users("r").len() == 1
+    assert hub.sweep(3001).len() == 0
+    let kinds = Vec.new<str>()
+    for e in hub.drain_events(0) { kinds.push(e.kind.clone()) }
+    let saw_expired = false
+    for k in kinds {
+        if k == "expired" { saw_expired = true }
+    }
+    assert saw_expired
+    assert hub.stats().expired_total == 1
+}
+
+test "config normalization and name parsers" {
+    let cfg = Config {
+        max_connections: 0,
+        max_rooms: 0,
+        default_room_capacity: 0,
+        max_subscriptions_per_connection: 0,
+        max_payload_bytes: 0,
+        outbox_max_messages: 0,
+        outbox_max_bytes: 0,
+        heartbeat_interval_ms: 5000,
+        heartbeat_timeout_ms: 1000,
+        policy: .DropNewest,
+    }
+    let hub = Hub.with_config(cfg)
+    let effective = hub.config()
+    assert effective.outbox_max_messages == 256
+    assert effective.max_payload_bytes == 65536
+    assert effective.heartbeat_timeout_ms == 5000
+    assert policy_name(.CoalesceLatest) == "coalesce_latest"
+    assert parse_policy("disconnect") is .Ok(_)
+    assert parse_policy("explode") is .Err(_)
+    assert status_name(.Away) == "away"
+    assert parse_status("busy") is .Ok(_)
+    assert parse_status("sleeping") is .Err(_)
+}
+
+test "stats count sends queued and dropped" {
+    let hub = Hub.with_config(t_small_config(.DropNewest, 1, 100000))
+    let a = t_id(hub.connect("ana", 0))
+    let _ = hub.send_to(a, envelope("m", "1"), 0)
+    let _ = hub.send_to(a, envelope("m", "2"), 0)
+    let stats = hub.stats()
+    assert stats.sends == 2
+    assert stats.queued_total == 1
+    assert stats.dropped_total == 1
+    assert stats.connections == 1
+}

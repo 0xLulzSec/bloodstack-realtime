@@ -1,0 +1,549 @@
+namespace bloodstack_realtime
+
+// RFC 6455 WebSocket wire codec in pure Blood: frame encode/decode,
+// masking, fragmentation reassembly, close-code handling and the
+// opening-handshake accept key / upgrade check.
+//
+// Decoding is fail-closed and streaming-friendly. ws_decode_frame
+// returns a WsDecoded whose status is "ok", "incomplete" (feed more
+// bytes; nothing consumed) or "error" (protocol violation; close the
+// connection). RSV bits, unknown opcodes, fragmented or oversized
+// control frames, non-minimal length encodings, a 64-bit length with
+// the high bit set, payloads above the caller's cap, and masking that
+// violates the selected mask mode are all errors, never partial frames.
+//
+// This file opens no socket and negotiates no extensions: the caller
+// owns the transport and feeds bytes in and out. Per RFC 6455 section
+// 5.3 a server must require masked client frames (WS_MASK_REQUIRE) and
+// a client must reject masked server frames (WS_MASK_FORBID); servers
+// send unmasked, clients mask with a fresh unpredictable key.
+
+pub const WS_OP_CONTINUATION: u64 = 0
+pub const WS_OP_TEXT: u64 = 1
+pub const WS_OP_BINARY: u64 = 2
+pub const WS_OP_CLOSE: u64 = 8
+pub const WS_OP_PING: u64 = 9
+pub const WS_OP_PONG: u64 = 10
+
+pub const WS_MASK_ANY: u64 = 0
+pub const WS_MASK_REQUIRE: u64 = 1
+pub const WS_MASK_FORBID: u64 = 2
+
+// Default payload cap when a caller passes max_payload 0: 1 MiB.
+pub const WS_DEFAULT_MAX_PAYLOAD: u64 = 1048576
+
+pub fn ws_opcode_name(opcode: u64) -> str {
+    if opcode == 0 { "continuation" }
+    else if opcode == 1 { "text" }
+    else if opcode == 2 { "binary" }
+    else if opcode == 8 { "close" }
+    else if opcode == 9 { "ping" }
+    else if opcode == 10 { "pong" }
+    else { "unknown" }
+}
+
+pub fn ws_is_control(opcode: u64) -> bool {
+    opcode >= 8
+}
+
+pub struct WsFrame {
+    pub fin: bool
+    pub opcode: u64
+    pub masked: bool
+    pub payload: Vec<u8>
+}
+
+// status: "ok" | "incomplete" | "error". On "ok", frame is present and
+// consumed is the frame's byte length in the input buffer, so a caller
+// buffering a stream keeps the remainder for the next call.
+pub struct WsDecoded {
+    pub status: str
+    pub frame: Option<WsFrame>
+    pub consumed: u64
+    pub error: str
+}
+
+// A complete (reassembled) message, or a control frame passed through
+// by the reassembler. `text` is the validated UTF-8 payload for text
+// messages and empty otherwise.
+pub struct WsMessage {
+    pub opcode: u64
+    pub payload: Vec<u8>
+    pub text: str
+}
+
+pub struct WsClose {
+    pub code: u64
+    pub reason: str
+}
+
+// ---------- masking ----------
+
+// XOR payload with the 4-byte masking key (its own inverse).
+pub fn ws_apply_mask(payload: Vec<u8>, mask_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    if mask_key.len() != 4 { return .Err("masking key must be 4 bytes") }
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= payload.len() { break }
+        out.push((payload[i].to_u64() ^ mask_key[i % 4].to_u64()).to_u8())
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// ---------- encoding ----------
+
+fn ws_valid_opcode(opcode: u64) -> bool {
+    opcode == 0 || opcode == 1 || opcode == 2
+        || opcode == 8 || opcode == 9 || opcode == 10
+}
+
+// Encode one frame. An empty mask_key sends unmasked (server side); a
+// 4-byte mask_key masks (client side). Control frames must be final
+// with at most 125 payload bytes; anything else is refused, not
+// truncated.
+pub fn ws_encode_frame(fin: bool, opcode: u64, payload: Vec<u8>, mask_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    if !ws_valid_opcode(opcode) { return .Err("unknown websocket opcode: ${opcode}") }
+    if mask_key.len() != 0 && mask_key.len() != 4 {
+        return .Err("masking key must be 0 or 4 bytes")
+    }
+    if ws_is_control(opcode) {
+        if !fin { return .Err("control frames must not be fragmented") }
+        if payload.len() > 125 { return .Err("control frame payload exceeds 125 bytes") }
+    }
+    let out = Vec.new<u8>()
+    let b0: u64 = opcode
+    if fin { b0 = b0 + 128 }
+    out.push(b0.to_u8())
+    let mask_bit: u64 = if mask_key.len() == 4 { 128 } else { 0 }
+    let len = payload.len()
+    if len < 126 {
+        out.push((mask_bit + len).to_u8())
+    } else if len <= 65535 {
+        out.push((mask_bit + 126).to_u8())
+        out.push((len >> 8).to_u8())
+        out.push((len & 255).to_u8())
+    } else {
+        out.push((mask_bit + 127).to_u8())
+        let shift: u64 = 56
+        loop {
+            out.push(((len >> shift) & 255).to_u8())
+            if shift == 0 { break }
+            shift = shift - 8
+        }
+    }
+    if mask_key.len() == 4 {
+        for k in mask_key { out.push(k) }
+        let masked_r = ws_apply_mask(payload, mask_key)
+        let masked = match masked_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        for b in masked { out.push(b) }
+    } else {
+        for b in payload { out.push(b) }
+    }
+    .Ok(out)
+}
+
+pub fn ws_encode_text(text: str) -> Vec<u8> {
+    let r = ws_encode_frame(true, WS_OP_TEXT, std.bytes.of_str(text), Vec.new<u8>())
+    match r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+pub fn ws_encode_text_masked(text: str, mask_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    ws_encode_frame(true, WS_OP_TEXT, std.bytes.of_str(text), mask_key)
+}
+
+pub fn ws_encode_binary(payload: Vec<u8>) -> Vec<u8> {
+    let r = ws_encode_frame(true, WS_OP_BINARY, payload, Vec.new<u8>())
+    match r { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+}
+
+pub fn ws_encode_binary_masked(payload: Vec<u8>, mask_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    ws_encode_frame(true, WS_OP_BINARY, payload, mask_key)
+}
+
+pub fn ws_encode_ping(payload: Vec<u8>) -> Result<Vec<u8>, str> {
+    ws_encode_frame(true, WS_OP_PING, payload, Vec.new<u8>())
+}
+
+pub fn ws_encode_pong(payload: Vec<u8>) -> Result<Vec<u8>, str> {
+    ws_encode_frame(true, WS_OP_PONG, payload, Vec.new<u8>())
+}
+
+// The pong answering a ping: same payload, pong opcode (RFC 6455 5.5.3).
+pub fn ws_pong_for(ping: WsFrame) -> Result<Vec<u8>, str> {
+    if ping.opcode != WS_OP_PING { return .Err("not a ping frame") }
+    ws_encode_pong(ping.payload)
+}
+
+// Valid close codes on the wire: 1000-1014 except 1004/1005/1006, and
+// 3000-4999 for application use. 1005/1006 are reserved pseudo-codes
+// that must never be sent.
+pub fn ws_valid_close_code(code: u64) -> bool {
+    if code >= 3000 && code <= 4999 { return true }
+    if code < 1000 || code > 1014 { return false }
+    code != 1004 && code != 1005 && code != 1006
+}
+
+pub fn ws_close_payload(code: u64, reason: str) -> Result<Vec<u8>, str> {
+    if !ws_valid_close_code(code) { return .Err("invalid close code: ${code}") }
+    if reason.len() > 123 { return .Err("close reason exceeds 123 bytes") }
+    let out = Vec.new<u8>()
+    out.push((code >> 8).to_u8())
+    out.push((code & 255).to_u8())
+    for b in std.bytes.of_str(reason) { out.push(b) }
+    .Ok(out)
+}
+
+pub fn ws_encode_close(code: u64, reason: str) -> Result<Vec<u8>, str> {
+    let payload_r = ws_close_payload(code, reason)
+    let payload = match payload_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    ws_encode_frame(true, WS_OP_CLOSE, payload, Vec.new<u8>())
+}
+
+pub fn ws_encode_close_masked(code: u64, reason: str, mask_key: Vec<u8>) -> Result<Vec<u8>, str> {
+    let payload_r = ws_close_payload(code, reason)
+    let payload = match payload_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    ws_encode_frame(true, WS_OP_CLOSE, payload, mask_key)
+}
+
+// Parse a close frame payload: empty means code 1005 (no status), a
+// single byte is a protocol error, otherwise a validated code plus a
+// UTF-8 reason.
+pub fn ws_parse_close(payload: Vec<u8>) -> Result<WsClose, str> {
+    if payload.is_empty() {
+        return .Ok(WsClose { code: 1005, reason: "" })
+    }
+    if payload.len() == 1 { return .Err("close payload of 1 byte is invalid") }
+    let code = payload[0].to_u64() * 256 + payload[1].to_u64()
+    if !ws_valid_close_code(code) { return .Err("invalid close code: ${code}") }
+    let reason_bytes = payload.slice(2, payload.len())
+    let r = try std.text.from_utf8_slice(reason_bytes.view_of())
+    match r {
+        .Ok(reason) => .Ok(WsClose { code: code, reason: reason }),
+        .Err(_) => .Err("close reason is not valid utf-8"),
+    }
+}
+
+// ---------- decoding ----------
+
+fn ws_incomplete() -> WsDecoded {
+    WsDecoded { status: "incomplete", frame: .None, consumed: 0, error: "" }
+}
+
+fn ws_error(message: str) -> WsDecoded {
+    WsDecoded { status: "error", frame: .None, consumed: 0, error: message.clone() }
+}
+
+// Decode one frame from the head of `data`. max_payload 0 selects the
+// 1 MiB default; a declared length above the cap is an error as soon
+// as the header is readable, before the payload arrives. mask_mode is
+// WS_MASK_ANY, WS_MASK_REQUIRE (server reading client frames) or
+// WS_MASK_FORBID (client reading server frames).
+pub fn ws_decode_frame(data: Vec<u8>, max_payload: u64, mask_mode: u64) -> WsDecoded {
+    let cap = if max_payload == 0 { WS_DEFAULT_MAX_PAYLOAD } else { max_payload }
+    if data.len() < 2 { return ws_incomplete() }
+    let b0 = data[0].to_u64()
+    let b1 = data[1].to_u64()
+    let fin = b0 >= 128
+    let rsv = (b0 >> 4) & 7
+    let opcode = b0 & 15
+    let masked = b1 >= 128
+    let len_code = b1 & 127
+    if rsv != 0 { return ws_error("rsv bits set without a negotiated extension") }
+    if !ws_valid_opcode(opcode) { return ws_error("unknown websocket opcode: ${opcode}") }
+    if mask_mode == WS_MASK_REQUIRE && !masked {
+        return ws_error("client frame is not masked")
+    }
+    if mask_mode == WS_MASK_FORBID && masked {
+        return ws_error("server frame must not be masked")
+    }
+    if ws_is_control(opcode) && !fin {
+        return ws_error("control frames must not be fragmented")
+    }
+    let pos: u64 = 2
+    let payload_len: u64 = 0
+    if len_code < 126 {
+        payload_len = len_code
+    } else if len_code == 126 {
+        if data.len() < pos + 2 { return ws_incomplete() }
+        payload_len = data[pos].to_u64() * 256 + data[pos + 1].to_u64()
+        pos = pos + 2
+        if payload_len < 126 {
+            return ws_error("non-minimal length encoding")
+        }
+    } else {
+        if data.len() < pos + 8 { return ws_incomplete() }
+        if data[pos].to_u64() >= 128 {
+            return ws_error("64-bit length has the high bit set")
+        }
+        let i: u64 = 0
+        loop {
+            if i >= 8 { break }
+            payload_len = payload_len * 256 + data[pos + i].to_u64()
+            i = i + 1
+        }
+        pos = pos + 8
+        if payload_len <= 65535 {
+            return ws_error("non-minimal length encoding")
+        }
+    }
+    if ws_is_control(opcode) && payload_len > 125 {
+        return ws_error("control frame payload exceeds 125 bytes")
+    }
+    if payload_len > cap {
+        return ws_error("frame payload exceeds cap of ${cap} bytes")
+    }
+    let mask_key = Vec.new<u8>()
+    if masked {
+        if data.len() < pos + 4 { return ws_incomplete() }
+        let i: u64 = 0
+        loop {
+            if i >= 4 { break }
+            mask_key.push(data[pos + i])
+            i = i + 1
+        }
+        pos = pos + 4
+    }
+    if data.len() < pos + payload_len { return ws_incomplete() }
+    let raw = data.slice(pos, pos + payload_len)
+    let payload = raw.clone()
+    if masked {
+        let unmasked_r = ws_apply_mask(raw, mask_key)
+        payload = match unmasked_r {
+            .Ok(v) => v,
+            .Err(m) => return ws_error(m),
+        }
+    }
+    WsDecoded {
+        status: "ok",
+        frame: .Some(WsFrame {
+            fin: fin,
+            opcode: opcode,
+            masked: masked,
+            payload: payload.clone(),
+        }),
+        consumed: pos + payload_len,
+        error: "",
+    }
+}
+
+// Server side: client frames must be masked.
+pub fn ws_decode_client_frame(data: Vec<u8>, max_payload: u64) -> WsDecoded {
+    ws_decode_frame(data, max_payload, WS_MASK_REQUIRE)
+}
+
+// Client side: server frames must not be masked.
+pub fn ws_decode_server_frame(data: Vec<u8>, max_payload: u64) -> WsDecoded {
+    ws_decode_frame(data, max_payload, WS_MASK_FORBID)
+}
+
+// Validated UTF-8 text of a complete text frame. Fragmented text must
+// go through the reassembler, which validates the joined message (a
+// multi-byte character may straddle fragments).
+pub fn ws_frame_text(frame: WsFrame) -> Result<str, str> {
+    if frame.opcode != WS_OP_TEXT { return .Err("not a text frame") }
+    if !frame.fin { return .Err("fragmented text frame; use the reassembler") }
+    let r = try std.text.from_utf8_slice(frame.payload.view_of())
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("text frame is not valid utf-8"),
+    }
+}
+
+// ---------- fragmentation reassembly ----------
+
+pub struct WsReassembler {
+    max_message_bytes: u64
+    active: bool
+    opcode: u64
+    payload: Vec<u8>
+}
+
+pub fn WsReassembler.new(max_message_bytes: u64) -> WsReassembler {
+    let cap = if max_message_bytes == 0 { WS_DEFAULT_MAX_PAYLOAD } else { max_message_bytes }
+    WsReassembler {
+        max_message_bytes: cap,
+        active: false,
+        opcode: 0,
+        payload: Vec.new<u8>(),
+    }
+}
+
+pub fn WsReassembler.in_fragment(r: WsReassembler) -> bool {
+    r.active
+}
+
+fn ws_finish_message(opcode: u64, payload: Vec<u8>) -> Result<WsMessage, str> {
+    if opcode == WS_OP_TEXT {
+        let r = try std.text.from_utf8_slice(payload.view_of())
+        match r {
+            .Ok(text) => .Ok(WsMessage { opcode: opcode, payload: payload.clone(), text: text }),
+            .Err(_) => .Err("text message is not valid utf-8"),
+        }
+    } else {
+        .Ok(WsMessage { opcode: opcode, payload: payload.clone(), text: "" })
+    }
+}
+
+// Feed one decoded frame. Returns Ok(Some(message)) for a complete
+// data message and for each control frame (control frames may arrive
+// interleaved inside a fragmented message and pass straight through),
+// Ok(None) while a fragmented message is still incomplete, and Err on
+// a protocol violation: continuation without a start, a new data frame
+// mid-fragment, or a message over the byte cap.
+pub fn WsReassembler.push(mut r: WsReassembler, frame: WsFrame) -> Result<Option<WsMessage>, str> {
+    if ws_is_control(frame.opcode) {
+        if frame.opcode == WS_OP_CLOSE {
+            let parsed = ws_parse_close(frame.payload)
+            match parsed {
+                .Ok(_) => {},
+                .Err(m) => return .Err(m),
+            }
+        }
+        let msg_r = ws_finish_message(frame.opcode, frame.payload)
+        match msg_r {
+            .Ok(msg) => return .Ok(.Some(msg)),
+            .Err(m) => return .Err(m),
+        }
+    }
+    if frame.opcode == WS_OP_CONTINUATION {
+        if !r.active { return .Err("continuation frame without a fragmented message") }
+        if r.payload.len() + frame.payload.len() > r.max_message_bytes {
+            return .Err("message exceeds cap of ${r.max_message_bytes} bytes")
+        }
+        for b in frame.payload { r.payload.push(b) }
+        if !frame.fin { return .Ok(.None) }
+        let opcode = r.opcode
+        let payload = r.payload.clone()
+        r.active = false
+        r.opcode = 0
+        r.payload = Vec.new<u8>()
+        let msg_r = ws_finish_message(opcode, payload)
+        match msg_r {
+            .Ok(msg) => .Ok(.Some(msg)),
+            .Err(m) => .Err(m),
+        }
+    } else {
+        if r.active { return .Err("new data frame during a fragmented message") }
+        if frame.payload.len() > r.max_message_bytes {
+            return .Err("message exceeds cap of ${r.max_message_bytes} bytes")
+        }
+        if frame.fin {
+            let msg_r = ws_finish_message(frame.opcode, frame.payload)
+            match msg_r {
+                .Ok(msg) => .Ok(.Some(msg)),
+                .Err(m) => .Err(m),
+            }
+        } else {
+            r.active = true
+            r.opcode = frame.opcode
+            r.payload = frame.payload.clone()
+            .Ok(.None)
+        }
+    }
+}
+
+// ---------- opening handshake (RFC 6455 section 4) ----------
+
+const WS_GUID: str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// A client key is base64 for exactly 16 bytes.
+pub fn ws_valid_client_key(key: str) -> bool {
+    let r = try std.enc.base64_decode_vec(std.bytes.of_str(key), .Standard)
+    match r {
+        .Ok(bytes) => bytes.len() == 16,
+        .Err(_) => false,
+    }
+}
+
+// Sec-WebSocket-Accept value for a client key:
+// base64(SHA-1(key + GUID)). The RFC 6455 example key
+// dGhlIHNhbXBsZSBub25jZQ== yields s3pPLMBiTxaQ9kYGzzhZRbK+xOo=.
+pub fn ws_accept_key(client_key: str) -> Result<str, str> {
+    if !ws_valid_client_key(client_key) {
+        return .Err("invalid Sec-WebSocket-Key")
+    }
+    let material = std.bytes.of_str("${client_key}${WS_GUID}")
+    let digest = std.crypto.sha1(material.view_of())
+    let bytes = Vec.new<u8>()
+    for b in digest { bytes.push(b) }
+    .Ok(std.enc.base64_str(bytes, .Standard))
+}
+
+// The 101 response head. An empty subprotocol omits the header; a
+// non-empty one must be a single token the server selected from the
+// client's offer.
+pub fn ws_handshake_response(client_key: str, subprotocol: str) -> Result<str, str> {
+    let accept_r = ws_accept_key(client_key)
+    let accept = match accept_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !subprotocol.is_empty() && !valid_name(subprotocol) {
+        return .Err("invalid subprotocol token")
+    }
+    let out = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ${accept}\r\n"
+    if !subprotocol.is_empty() {
+        out.push("Sec-WebSocket-Protocol: ${subprotocol}\r\n")
+    }
+    out.push("\r\n")
+    .Ok(out)
+}
+
+fn ws_header_value(headers: str, want: str) -> Option<str> {
+    for line in headers.lines() {
+        let i: u64 = 0
+        let colon: i64 = -1
+        loop {
+            if i >= line.len() { break }
+            if line.byte(i) == 58 { colon = i.to_i64(); break }
+            i = i + 1
+        }
+        if colon <= 0 { continue }
+        let name = line[0..colon.to_u64()].trim()
+        if std.text.eq_ignore_ascii_case(name, want) {
+            return .Some(line[colon.to_u64() + 1..line.len()].trim())
+        }
+    }
+    .None
+}
+
+fn ws_header_has_token(value: str, token: str) -> bool {
+    for part in value.split(",") {
+        if std.text.eq_ignore_ascii_case(part.trim(), token) { return true }
+    }
+    false
+}
+
+// Validate a client's opening handshake request head (request line plus
+// headers, CRLF or LF separated) and return its Sec-WebSocket-Key.
+// Requires a GET, Upgrade: websocket, Connection: Upgrade and
+// Sec-WebSocket-Version: 13.
+pub fn ws_check_upgrade_request(headers: str) -> Result<str, str> {
+    let lines = headers.lines()
+    if lines.is_empty() { return .Err("empty handshake request") }
+    if !lines[0].starts_with("GET ") {
+        return .Err("websocket handshake must be a GET")
+    }
+    let upgrade = ws_header_value(headers, "upgrade")
+    if upgrade is .None { return .Err("missing Upgrade header") }
+    if !ws_header_has_token(upgrade ?? "", "websocket") {
+        return .Err("Upgrade header does not name websocket")
+    }
+    let connection = ws_header_value(headers, "connection")
+    if connection is .None { return .Err("missing Connection header") }
+    if !ws_header_has_token(connection ?? "", "upgrade") {
+        return .Err("Connection header does not name Upgrade")
+    }
+    let version = ws_header_value(headers, "sec-websocket-version")
+    if version is .None { return .Err("missing Sec-WebSocket-Version header") }
+    if (version ?? "") != "13" {
+        let v = version ?? ""
+        return .Err("unsupported Sec-WebSocket-Version: ${v}")
+    }
+    let key = ws_header_value(headers, "sec-websocket-key")
+    if key is .None { return .Err("missing Sec-WebSocket-Key header") }
+    let value = key ?? ""
+    if !ws_valid_client_key(value) {
+        return .Err("invalid Sec-WebSocket-Key")
+    }
+    .Ok(value)
+}

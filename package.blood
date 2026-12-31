@@ -1,0 +1,9 @@
+/// Realtime rooms, presence, pub/sub, heartbeat and backpressure core with an RFC 6455 WebSocket frame codec, in pure Blood.
+Package {
+    name: "bloodstack_realtime"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "bloodstack_realtime.main"
+    caps: [.Stdio]
+    deps: []
+}

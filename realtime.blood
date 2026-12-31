@@ -1,0 +1,1499 @@
+namespace bloodstack_realtime
+
+// bloodstack-realtime: a transport-agnostic realtime core in pure Blood.
+//
+// The Hub owns connection, room, presence and subscription state plus a
+// bounded outbound queue ("outbox") per connection. It performs no I/O:
+// the caller owns sockets (or any other transport), feeds inbound events
+// in, and drains each connection's outbox to write to the wire. The
+// companion ws.blood codec turns envelopes into RFC 6455 frames and back,
+// but nothing in this file depends on WebSocket.
+//
+// Time is explicit: every operation that needs it takes `now_ms`
+// (milliseconds, any epoch the caller chooses), so heartbeat, presence
+// expiry and tests are deterministic with no clock dependency.
+//
+// Backpressure is per connection and bounded by both message count and
+// encoded byte count. When an outbox is full the configured policy
+// decides: drop the oldest queued envelope, drop the incoming one,
+// coalesce onto a queued envelope with the same event/room/topic/sender,
+// or disconnect the slow consumer. Every outcome is counted in the
+// returned Delivery, so loss is never silent.
+
+// ---------- public value types ----------
+
+@derive(Copy)
+pub enum BackpressurePolicy {
+    DropOldest
+    DropNewest
+    CoalesceLatest
+    Disconnect
+}
+
+pub fn policy_name(p: BackpressurePolicy) -> str {
+    match p {
+        .DropOldest => "drop_oldest",
+        .DropNewest => "drop_newest",
+        .CoalesceLatest => "coalesce_latest",
+        .Disconnect => "disconnect",
+    }
+}
+
+pub fn parse_policy(s: str) -> Result<BackpressurePolicy, str> {
+    if s == "drop_oldest" { return .Ok(.DropOldest) }
+    if s == "drop_newest" { return .Ok(.DropNewest) }
+    if s == "coalesce_latest" { return .Ok(.CoalesceLatest) }
+    if s == "disconnect" { return .Ok(.Disconnect) }
+    .Err("unknown backpressure policy: ${s}")
+}
+
+@derive(Copy)
+pub enum PresenceStatus {
+    Online
+    Away
+    Busy
+    Offline
+}
+
+pub fn status_name(s: PresenceStatus) -> str {
+    match s {
+        .Online => "online",
+        .Away => "away",
+        .Busy => "busy",
+        .Offline => "offline",
+    }
+}
+
+pub fn parse_status(s: str) -> Result<PresenceStatus, str> {
+    if s == "online" { return .Ok(.Online) }
+    if s == "away" { return .Ok(.Away) }
+    if s == "busy" { return .Ok(.Busy) }
+    if s == "offline" { return .Ok(.Offline) }
+    .Err("unknown presence status: ${s}")
+}
+
+// Hub limits and timing. A zero max_connections, max_rooms or
+// default_room_capacity means unlimited; a zero anywhere else selects
+// the documented default (see default_config).
+pub struct Config {
+    pub max_connections: u64
+    pub max_rooms: u64
+    pub default_room_capacity: u64
+    pub max_subscriptions_per_connection: u64
+    pub max_payload_bytes: u64
+    pub outbox_max_messages: u64
+    pub outbox_max_bytes: u64
+    pub heartbeat_interval_ms: u64
+    pub heartbeat_timeout_ms: u64
+    pub policy: BackpressurePolicy
+}
+
+pub fn default_config() -> Config {
+    Config {
+        max_connections: 10000,
+        max_rooms: 1000,
+        default_room_capacity: 0,
+        max_subscriptions_per_connection: 100,
+        max_payload_bytes: 65536,
+        outbox_max_messages: 256,
+        outbox_max_bytes: 262144,
+        heartbeat_interval_ms: 30000,
+        heartbeat_timeout_ms: 90000,
+        policy: .DropOldest,
+    }
+}
+
+// The unit that travels through rooms, topics and outboxes. `id` is a
+// hub-assigned monotonic sequence (any caller value is overwritten on
+// send); `ts_ms` is filled from the send time when left zero. `payload`
+// is opaque text — JSON, plain text, or base64 for binary data.
+pub struct Envelope {
+    pub id: u64
+    pub event: str
+    pub room: str
+    pub topic: str
+    pub from_connection: u64
+    pub from_user: str
+    pub payload: str
+    pub ts_ms: u64
+    pub correlation_id: str
+}
+
+pub fn envelope(event: str, payload: str) -> Envelope {
+    Envelope {
+        id: 0,
+        event: event.clone(),
+        room: "",
+        topic: "",
+        from_connection: 0,
+        from_user: "",
+        payload: payload.clone(),
+        ts_ms: 0,
+        correlation_id: "",
+    }
+}
+
+pub fn envelope_in_room(event: str, room: str, payload: str) -> Envelope {
+    let e = envelope(event, payload)
+    e.room = room.clone()
+    e
+}
+
+pub fn envelope_on_topic(event: str, topic: str, payload: str) -> Envelope {
+    let e = envelope(event, payload)
+    e.topic = topic.clone()
+    e
+}
+
+pub fn envelope_with_correlation(e: Envelope, correlation_id: str) -> Envelope {
+    let out = e.clone()
+    out.correlation_id = correlation_id.clone()
+    out
+}
+
+// Outcome of one send/broadcast/publish. `targeted` connections were
+// eligible; each either queued, coalesced, dropped, or was disconnected
+// as a slow consumer (listed in `disconnected` for the caller to close).
+pub struct Delivery {
+    pub envelope_id: u64
+    pub targeted: u64
+    pub queued: u64
+    pub dropped: u64
+    pub coalesced: u64
+    pub disconnected: Vec<u64>
+}
+
+// Snapshot of one connection. `closed` is true for a slow consumer the
+// hub has cut off but not yet forgotten; the caller closes its transport
+// and calls disconnect to forget the record.
+pub struct Connection {
+    pub id: u64
+    pub user: str
+    pub status: PresenceStatus
+    pub connected_at_ms: u64
+    pub last_seen_ms: u64
+    pub last_ping_ms: u64
+    pub rooms: Vec<str>
+    pub subscriptions: Vec<str>
+    pub outbox_messages: u64
+    pub outbox_bytes: u64
+    pub closed: bool
+    pub close_reason: str
+}
+
+pub struct Room {
+    pub name: str
+    pub capacity: u64
+    pub created_at_ms: u64
+    pub members: Vec<u64>
+}
+
+// One user's aggregated presence across all of their connections.
+pub struct Presence {
+    pub user: str
+    pub status: PresenceStatus
+    pub connections: Vec<u64>
+    pub rooms: Vec<str>
+    pub last_seen_ms: u64
+}
+
+// A presence lifecycle event for the caller to fan out or log. Kind is
+// one of: connected, disconnected, room_created, room_closed,
+// room_joined, room_left, status_changed, expired, slow_consumer.
+pub struct PresenceEvent {
+    pub kind: str
+    pub connection_id: u64
+    pub user: str
+    pub room: str
+    pub status: str
+    pub ts_ms: u64
+}
+
+@derive(Copy)
+pub struct HubStats {
+    pub connections: u64
+    pub rooms: u64
+    pub sends: u64
+    pub queued_total: u64
+    pub dropped_total: u64
+    pub coalesced_total: u64
+    pub disconnected_total: u64
+    pub expired_total: u64
+}
+
+// ---------- internal state ----------
+
+struct ConnState {
+    id: u64
+    user: str
+    status: PresenceStatus
+    connected_at_ms: u64
+    last_seen_ms: u64
+    last_ping_ms: u64
+    rooms: Vec<str>
+    subscriptions: Vec<str>
+    outbox: Vec<Envelope>
+    outbox_bytes: u64
+    closed: bool
+    close_reason: str
+}
+
+struct RoomState {
+    name: str
+    capacity: u64
+    created_at_ms: u64
+    members: Vec<u64>
+}
+
+pub struct Hub {
+    cfg: Config
+    conns: Vec<ConnState>
+    room_list: Vec<RoomState>
+    events: Vec<PresenceEvent>
+    next_connection_id: u64
+    next_envelope_id: u64
+    sends: u64
+    queued_total: u64
+    dropped_total: u64
+    coalesced_total: u64
+    disconnected_total: u64
+    expired_total: u64
+}
+
+// ---------- validation helpers ----------
+
+fn rt_is_name_byte(b: u8) -> bool {
+    (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57)
+        || b == 95 || b == 45
+}
+
+// Room and event names: letters, digits, `_`, `-`, plus `.` and `:`
+// separators (chat:42, room.lobby). No leading/trailing separator.
+pub fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if !rt_is_name_byte(b) && b != 46 && b != 58 { return false }
+        if (b == 46 || b == 58) && (i == 0 || i + 1 >= s.len()) { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn rt_valid_user(s: str) -> bool {
+    if s.is_empty() || s.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if s.byte(i) < 32 { return false }
+        i = i + 1
+    }
+    true
+}
+
+fn rt_valid_segment(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        if !rt_is_name_byte(s.byte(i)) { return false }
+        i = i + 1
+    }
+    true
+}
+
+// A publish topic: dot-separated segments, e.g. chat.room42.messages.
+pub fn valid_topic(topic: str) -> bool {
+    if topic.is_empty() || topic.len() > 256 { return false }
+    let parts = topic.split(".")
+    if parts.len() > 16 { return false }
+    for p in parts {
+        if !rt_valid_segment(p) { return false }
+    }
+    true
+}
+
+// A subscription pattern: topic segments, `*` for exactly one segment,
+// and a trailing `#` for zero or more remaining segments.
+pub fn valid_pattern(pattern: str) -> bool {
+    if pattern.is_empty() || pattern.len() > 256 { return false }
+    let parts = pattern.split(".")
+    if parts.len() > 16 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= parts.len() { break }
+        let p = parts[i]
+        if p == "#" {
+            if i + 1 != parts.len() { return false }
+        } else if p != "*" && !rt_valid_segment(p) {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+pub fn topic_matches(pattern: str, topic: str) -> bool {
+    if !valid_pattern(pattern) || !valid_topic(topic) { return false }
+    let pp = pattern.split(".")
+    let tp = topic.split(".")
+    let i: u64 = 0
+    loop {
+        if i >= pp.len() { return i >= tp.len() }
+        if pp[i] == "#" { return true }
+        if i >= tp.len() { return false }
+        if pp[i] != "*" && pp[i] != tp[i] { return false }
+        i = i + 1
+    }
+}
+
+fn rt_elapsed(now_ms: u64, then_ms: u64) -> u64 {
+    if now_ms >= then_ms { now_ms - then_ms } else { 0 }
+}
+
+fn rt_contains_str(xs: Vec<str>, want: str) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+fn rt_contains_id(xs: Vec<u64>, want: u64) -> bool {
+    for x in xs {
+        if x == want { return true }
+    }
+    false
+}
+
+fn rt_without_str(xs: Vec<str>, drop: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for x in xs {
+        if x != drop { out.push(x.clone()) }
+    }
+    out
+}
+
+fn rt_without_id(xs: Vec<u64>, drop: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for x in xs {
+        if x != drop { out.push(x) }
+    }
+    out
+}
+
+// ---------- envelope JSON codec ----------
+
+fn rt_json_escape(s: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= s.len() { break }
+        let b = s.byte(i)
+        if b == 34 { buf.push_str("\\\"") }
+        else if b == 92 { buf.push_str("\\\\") }
+        else if b == 10 { buf.push_str("\\n") }
+        else if b == 13 { buf.push_str("\\r") }
+        else if b == 9 { buf.push_str("\\t") }
+        else if b == 8 { buf.push_str("\\b") }
+        else if b == 12 { buf.push_str("\\f") }
+        else if b < 32 {
+            let hex = "0123456789abcdef"
+            buf.push_str("\\u00")
+            buf.push_byte(hex.byte((b >> 4).to_u64()))
+            buf.push_byte(hex.byte((b & 15).to_u64()))
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? ""
+}
+
+// Wire form, version 1:
+// {"v":1,"id":N,"event":"..","room":"..","topic":"..","from":N,
+//  "user":"..","payload":"..","ts":N,"corr":".."}
+pub fn encode_envelope(e: Envelope) -> str {
+    "{\"v\":1,\"id\":${e.id},\"event\":\"${rt_json_escape(e.event)}\",\"room\":\"${rt_json_escape(e.room)}\",\"topic\":\"${rt_json_escape(e.topic)}\",\"from\":${e.from_connection},\"user\":\"${rt_json_escape(e.from_user)}\",\"payload\":\"${rt_json_escape(e.payload)}\",\"ts\":${e.ts_ms},\"corr\":\"${rt_json_escape(e.correlation_id)}\"}"
+}
+
+pub fn envelope_size(e: Envelope) -> u64 {
+    encode_envelope(e).len()
+}
+
+struct RtJson {
+    s: str
+    pos: u64
+}
+
+fn RtJson.skip_ws(mut c: RtJson) {
+    loop {
+        if c.pos >= c.s.len() { break }
+        let b = c.s.byte(c.pos)
+        if b == 32 || b == 9 || b == 10 || b == 13 {
+            c.pos = c.pos + 1
+        } else {
+            break
+        }
+    }
+}
+
+fn RtJson.expect(mut c: RtJson, b: u8) -> Result<bool, str> {
+    c.skip_ws()
+    if c.pos >= c.s.len() || c.s.byte(c.pos) != b {
+        return .Err("malformed envelope json at ${c.pos}")
+    }
+    c.pos = c.pos + 1
+    .Ok(true)
+}
+
+fn rt_hex_val(b: u8) -> i64 {
+    if b >= 48 && b <= 57 { (b - 48).to_i64() }
+    else if b >= 97 && b <= 102 { (b - 87).to_i64() }
+    else if b >= 65 && b <= 70 { (b - 55).to_i64() }
+    else { -1 }
+}
+
+fn rt_push_utf8(mut buf: std.bytes.Bytes, cp: u64) {
+    if cp < 128 {
+        buf.push_byte(cp.to_u8())
+    } else if cp < 2048 {
+        buf.push_byte((192 + (cp >> 6)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else if cp < 65536 {
+        buf.push_byte((224 + (cp >> 12)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    } else {
+        buf.push_byte((240 + (cp >> 18)).to_u8())
+        buf.push_byte((128 + ((cp >> 12) & 63)).to_u8())
+        buf.push_byte((128 + ((cp >> 6) & 63)).to_u8())
+        buf.push_byte((128 + (cp & 63)).to_u8())
+    }
+}
+
+fn RtJson.hex4(mut c: RtJson) -> Result<u64, str> {
+    if c.pos + 4 > c.s.len() { return .Err("truncated \\u escape") }
+    let v: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        let d = rt_hex_val(c.s.byte(c.pos + i))
+        if d < 0 { return .Err("invalid \\u escape") }
+        v = v * 16 + d.to_u64()
+        i = i + 1
+    }
+    c.pos = c.pos + 4
+    .Ok(v)
+}
+
+fn RtJson.string(mut c: RtJson) -> Result<str, str> {
+    c.skip_ws()
+    if c.pos >= c.s.len() || c.s.byte(c.pos) != 34 {
+        return .Err("expected json string at ${c.pos}")
+    }
+    c.pos = c.pos + 1
+    let buf = std.bytes.Bytes.new()
+    loop {
+        if c.pos >= c.s.len() { return .Err("unterminated json string") }
+        let b = c.s.byte(c.pos)
+        c.pos = c.pos + 1
+        if b == 34 { break }
+        if b < 32 { return .Err("control character in json string") }
+        if b != 92 {
+            buf.push_byte(b)
+            continue
+        }
+        if c.pos >= c.s.len() { return .Err("unterminated json escape") }
+        let esc = c.s.byte(c.pos)
+        c.pos = c.pos + 1
+        if esc == 34 { buf.push_byte(34) }
+        else if esc == 92 { buf.push_byte(92) }
+        else if esc == 47 { buf.push_byte(47) }
+        else if esc == 98 { buf.push_byte(8) }
+        else if esc == 102 { buf.push_byte(12) }
+        else if esc == 110 { buf.push_byte(10) }
+        else if esc == 114 { buf.push_byte(13) }
+        else if esc == 116 { buf.push_byte(9) }
+        else if esc == 117 {
+            let hi_r = c.hex4()
+            let hi = match hi_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if hi >= 55296 && hi <= 56319 {
+                // High surrogate: a \uDC00-\uDFFF escape must follow.
+                if c.pos + 2 > c.s.len() || c.s.byte(c.pos) != 92 || c.s.byte(c.pos + 1) != 117 {
+                    return .Err("unpaired surrogate in json string")
+                }
+                c.pos = c.pos + 2
+                let lo_r = c.hex4()
+                let lo = match lo_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+                if lo < 56320 || lo > 57343 { return .Err("unpaired surrogate in json string") }
+                rt_push_utf8(mut buf, 65536 + ((hi - 55296) << 10) + (lo - 56320))
+            } else if hi >= 56320 && hi <= 57343 {
+                return .Err("unpaired surrogate in json string")
+            } else {
+                rt_push_utf8(mut buf, hi)
+            }
+        } else {
+            return .Err("invalid json escape")
+        }
+    }
+    let r = try buf.to_str()
+    match r {
+        .Ok(v) => .Ok(v),
+        .Err(_) => .Err("invalid utf-8 in json string"),
+    }
+}
+
+fn RtJson.number(mut c: RtJson) -> Result<u64, str> {
+    c.skip_ws()
+    let start = c.pos
+    let v: u64 = 0
+    loop {
+        if c.pos >= c.s.len() { break }
+        let b = c.s.byte(c.pos)
+        if b < 48 || b > 57 { break }
+        let digit = (b - 48).to_u64()
+        if v > (18446744073709551615 - digit) / 10 {
+            return .Err("envelope number out of range")
+        }
+        v = v * 10 + digit
+        c.pos = c.pos + 1
+    }
+    if c.pos == start { return .Err("expected json number at ${start}") }
+    if c.pos - start > 1 && c.s.byte(start) == 48 {
+        return .Err("leading zero in envelope number")
+    }
+    .Ok(v)
+}
+
+// Strict decode of the version-1 wire form. Unknown or duplicate keys,
+// a wrong version, trailing bytes and malformed strings all fail.
+pub fn decode_envelope(text: str) -> Result<Envelope, str> {
+    let c = RtJson { s: text.clone(), pos: 0 }
+    let e = envelope("", "")
+    let seen = Vec.new<str>()
+    let version: u64 = 0
+    let open_r = c.expect(123)
+    match open_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    c.skip_ws()
+    if c.pos < c.s.len() && c.s.byte(c.pos) == 125 {
+        return .Err("empty envelope object")
+    }
+    loop {
+        let key_r = c.string()
+        let key = match key_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+        if rt_contains_str(seen, key) { return .Err("duplicate envelope key: ${key}") }
+        seen.push(key.clone())
+        let colon_r = c.expect(58)
+        match colon_r { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        if key == "v" || key == "id" || key == "from" || key == "ts" {
+            let n_r = c.number()
+            let n = match n_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+            if key == "v" { version = n }
+            else if key == "id" { e.id = n }
+            else if key == "from" { e.from_connection = n }
+            else { e.ts_ms = n }
+        } else if key == "event" || key == "room" || key == "topic"
+            || key == "user" || key == "payload" || key == "corr" {
+            let v_r = c.string()
+            let v = match v_r { .Ok(x) => x, .Err(m) => return .Err(m) }
+            if key == "event" { e.event = v }
+            else if key == "room" { e.room = v }
+            else if key == "topic" { e.topic = v }
+            else if key == "user" { e.from_user = v }
+            else if key == "payload" { e.payload = v }
+            else { e.correlation_id = v }
+        } else {
+            return .Err("unknown envelope key: ${key}")
+        }
+        c.skip_ws()
+        if c.pos >= c.s.len() { return .Err("unterminated envelope object") }
+        let b = c.s.byte(c.pos)
+        c.pos = c.pos + 1
+        if b == 125 { break }
+        if b != 44 { return .Err("malformed envelope json at ${c.pos}") }
+    }
+    c.skip_ws()
+    if c.pos != c.s.len() { return .Err("trailing bytes after envelope") }
+    if version != 1 { return .Err("unsupported envelope version: ${version}") }
+    if !valid_name(e.event) { return .Err("invalid envelope event") }
+    if !e.room.is_empty() && !valid_name(e.room) { return .Err("invalid envelope room") }
+    if !e.topic.is_empty() && !valid_topic(e.topic) { return .Err("invalid envelope topic") }
+    .Ok(e)
+}
+
+// ---------- hub construction ----------
+
+fn rt_normalize(cfg: Config) -> Config {
+    let out = cfg.clone()
+    let d = default_config()
+    if out.max_subscriptions_per_connection == 0 {
+        out.max_subscriptions_per_connection = d.max_subscriptions_per_connection
+    }
+    if out.max_payload_bytes == 0 { out.max_payload_bytes = d.max_payload_bytes }
+    if out.outbox_max_messages == 0 { out.outbox_max_messages = d.outbox_max_messages }
+    if out.outbox_max_bytes == 0 { out.outbox_max_bytes = d.outbox_max_bytes }
+    if out.heartbeat_interval_ms == 0 {
+        out.heartbeat_interval_ms = d.heartbeat_interval_ms
+    }
+    if out.heartbeat_timeout_ms == 0 {
+        out.heartbeat_timeout_ms = d.heartbeat_timeout_ms
+    }
+    if out.heartbeat_timeout_ms < out.heartbeat_interval_ms {
+        out.heartbeat_timeout_ms = out.heartbeat_interval_ms
+    }
+    out
+}
+
+pub fn Hub.new() -> Hub {
+    Hub.with_config(default_config())
+}
+
+pub fn Hub.with_config(cfg: Config) -> Hub {
+    Hub {
+        cfg: rt_normalize(cfg),
+        conns: Vec.new<ConnState>(),
+        room_list: Vec.new<RoomState>(),
+        events: Vec.new<PresenceEvent>(),
+        next_connection_id: 1,
+        next_envelope_id: 1,
+        sends: 0,
+        queued_total: 0,
+        dropped_total: 0,
+        coalesced_total: 0,
+        disconnected_total: 0,
+        expired_total: 0,
+    }
+}
+
+pub fn Hub.config(h: Hub) -> Config {
+    h.cfg.clone()
+}
+
+// ---------- internal lookup / mutation ----------
+
+priv fn Hub.conn_index(h: Hub, id: u64) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= h.conns.len() { break }
+        if h.conns[i].id == id { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+priv fn Hub.room_index(h: Hub, name: str) -> i64 {
+    let i: u64 = 0
+    loop {
+        if i >= h.room_list.len() { break }
+        if h.room_list[i].name == name { return i.to_i64() }
+        i = i + 1
+    }
+    -1
+}
+
+priv fn Hub.emit(mut h: Hub, kind: str, conn_id: u64, user: str, room: str, status: str, now_ms: u64) {
+    h.events.push(PresenceEvent {
+        kind: kind.clone(),
+        connection_id: conn_id,
+        user: user.clone(),
+        room: room.clone(),
+        status: status.clone(),
+        ts_ms: now_ms,
+    })
+}
+
+priv fn Hub.open_count(h: Hub) -> u64 {
+    let n: u64 = 0
+    for c in h.conns {
+        if !c.closed { n = n + 1 }
+    }
+    n
+}
+
+// Remove a connection from every room it is in, emitting room_left.
+priv fn Hub.strip_rooms(mut h: Hub, id: u64, now_ms: u64) {
+    let idx = h.conn_index(id)
+    if idx < 0 { return }
+    let user = h.conns[idx.to_u64()].user.clone()
+    let rooms = h.conns[idx.to_u64()].rooms.clone()
+    for room in rooms {
+        let ri = h.room_index(room)
+        if ri >= 0 {
+            let r = h.room_list[ri.to_u64()].clone()
+            r.members = rt_without_id(r.members, id)
+            h.room_list[ri.to_u64()] = r
+        }
+        h.emit("room_left", id, user, room, "", now_ms)
+    }
+    let c = h.conns[idx.to_u64()].clone()
+    c.rooms = Vec.new<str>()
+    h.conns[idx.to_u64()] = c
+}
+
+// ---------- connections & presence ----------
+
+pub fn Hub.connect(mut h: Hub, user: str, now_ms: u64) -> Result<u64, str> {
+    if !rt_valid_user(user) { return .Err("invalid user id") }
+    if h.cfg.max_connections > 0 && h.open_count() >= h.cfg.max_connections {
+        return .Err("connection limit reached")
+    }
+    let id = h.next_connection_id
+    h.next_connection_id = id + 1
+    h.conns.push(ConnState {
+        id: id,
+        user: user.clone(),
+        status: .Online,
+        connected_at_ms: now_ms,
+        last_seen_ms: now_ms,
+        last_ping_ms: now_ms,
+        rooms: Vec.new<str>(),
+        subscriptions: Vec.new<str>(),
+        outbox: Vec.new<Envelope>(),
+        outbox_bytes: 0,
+        closed: false,
+        close_reason: "",
+    })
+    h.emit("connected", id, user, "", "online", now_ms)
+    .Ok(id)
+}
+
+// Forget a connection. An open connection leaves its rooms and emits
+// room_left + disconnected; a hub-closed slow consumer is simply
+// forgotten. False when the id is unknown.
+pub fn Hub.disconnect(mut h: Hub, id: u64, now_ms: u64, reason: str) -> bool {
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    if !c.closed {
+        h.strip_rooms(id, now_ms)
+        h.emit("disconnected", id, c.user, "", reason, now_ms)
+    }
+    let out = Vec.new<ConnState>()
+    for x in h.conns {
+        if x.id != id { out.push(x.clone()) }
+    }
+    h.conns = out
+    true
+}
+
+fn rt_snapshot(c: ConnState) -> Connection {
+    Connection {
+        id: c.id,
+        user: c.user.clone(),
+        status: c.status,
+        connected_at_ms: c.connected_at_ms,
+        last_seen_ms: c.last_seen_ms,
+        last_ping_ms: c.last_ping_ms,
+        rooms: c.rooms.clone(),
+        subscriptions: c.subscriptions.clone(),
+        outbox_messages: c.outbox.len(),
+        outbox_bytes: c.outbox_bytes,
+        closed: c.closed,
+        close_reason: c.close_reason.clone(),
+    }
+}
+
+pub fn Hub.connection(h: Hub, id: u64) -> Option<Connection> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return .None }
+    .Some(rt_snapshot(h.conns[idx.to_u64()].clone()))
+}
+
+pub fn Hub.is_connected(h: Hub, id: u64) -> bool {
+    let idx = h.conn_index(id)
+    idx >= 0 && !h.conns[idx.to_u64()].closed
+}
+
+pub fn Hub.connection_count(h: Hub) -> u64 {
+    h.open_count()
+}
+
+// Open connections only; closed slow consumers awaiting disconnect are
+// in all_connections.
+pub fn Hub.connections(h: Hub) -> Vec<Connection> {
+    let out = Vec.new<Connection>()
+    for c in h.conns {
+        if !c.closed { out.push(rt_snapshot(c)) }
+    }
+    out
+}
+
+pub fn Hub.all_connections(h: Hub) -> Vec<Connection> {
+    let out = Vec.new<Connection>()
+    for c in h.conns {
+        out.push(rt_snapshot(c))
+    }
+    out
+}
+
+pub fn Hub.user_connections(h: Hub, user: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for c in h.conns {
+        if !c.closed && c.user == user { out.push(c.id) }
+    }
+    out
+}
+
+pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) -> Result<bool, str> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return .Err("unknown connection: ${id}") }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return .Err("connection is closed: ${id}") }
+    let changed = status_name(c.status) != status_name(status)
+    c.status = status
+    c.last_seen_ms = now_ms
+    h.conns[idx.to_u64()] = c.clone()
+    if changed {
+        h.emit("status_changed", id, c.user, "", status_name(status), now_ms)
+    }
+    .Ok(changed)
+}
+
+// Record activity (a pong, or any inbound frame): refreshes presence
+// and clears the outstanding-ping clock.
+pub fn Hub.touch(mut h: Hub, id: u64, now_ms: u64) -> bool {
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return false }
+    c.last_seen_ms = now_ms
+    c.last_ping_ms = now_ms
+    h.conns[idx.to_u64()] = c
+    true
+}
+
+fn rt_presence_for(h: Hub, user: str) -> Option<Presence> {
+    let ids = Vec.new<u64>()
+    let rooms = Vec.new<str>()
+    let last_seen: u64 = 0
+    let best = PresenceStatus.Offline
+    let rank: u64 = 0
+    for c in h.conns {
+        if c.closed || c.user != user { continue }
+        ids.push(c.id)
+        for r in c.rooms {
+            if !rt_contains_str(rooms, r) { rooms.push(r.clone()) }
+        }
+        if c.last_seen_ms > last_seen { last_seen = c.last_seen_ms }
+        // Online beats busy beats away beats offline.
+        let r: u64 = 0
+        if c.status is .Online { r = 4 }
+        else if c.status is .Busy { r = 3 }
+        else if c.status is .Away { r = 2 }
+        else { r = 1 }
+        if r > rank {
+            rank = r
+            best = c.status
+        }
+    }
+    if ids.is_empty() { return .None }
+    .Some(Presence {
+        user: user.clone(),
+        status: best,
+        connections: ids,
+        rooms: rooms,
+        last_seen_ms: last_seen,
+    })
+}
+
+pub fn Hub.presence_of(h: Hub, user: str) -> Option<Presence> {
+    rt_presence_for(h, user)
+}
+
+pub fn Hub.is_online(h: Hub, user: str) -> bool {
+    h.user_connections(user).len() > 0
+}
+
+// Aggregated presence of every user with a connection in the room.
+pub fn Hub.presence(h: Hub, room: str) -> Vec<Presence> {
+    let out = Vec.new<Presence>()
+    let ri = h.room_index(room)
+    if ri < 0 { return out }
+    let users = Vec.new<str>()
+    for member in h.room_list[ri.to_u64()].members {
+        let idx = h.conn_index(member)
+        if idx < 0 { continue }
+        let user = h.conns[idx.to_u64()].user.clone()
+        if !rt_contains_str(users, user) { users.push(user) }
+    }
+    for user in users {
+        let p = rt_presence_for(h, user)
+        if p is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+pub fn Hub.online_users(h: Hub, room: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in h.presence(room) {
+        out.push(p.user.clone())
+    }
+    out
+}
+
+// ---------- rooms ----------
+
+// Create a room explicitly (join also auto-creates with the default
+// capacity). Capacity 0 selects the config default; Ok(false) when the
+// room already exists.
+pub fn Hub.create_room(mut h: Hub, name: str, capacity: u64, now_ms: u64) -> Result<bool, str> {
+    if !valid_name(name) { return .Err("invalid room name: ${name}") }
+    if h.room_index(name) >= 0 { return .Ok(false) }
+    if h.cfg.max_rooms > 0 && h.room_list.len() >= h.cfg.max_rooms {
+        return .Err("room limit reached")
+    }
+    let cap = if capacity == 0 { h.cfg.default_room_capacity } else { capacity }
+    h.room_list.push(RoomState {
+        name: name.clone(),
+        capacity: cap,
+        created_at_ms: now_ms,
+        members: Vec.new<u64>(),
+    })
+    h.emit("room_created", 0, "", name, "", now_ms)
+    .Ok(true)
+}
+
+// Close a room, evicting every member. False when unknown.
+pub fn Hub.close_room(mut h: Hub, name: str, now_ms: u64) -> bool {
+    let ri = h.room_index(name)
+    if ri < 0 { return false }
+    let members = h.room_list[ri.to_u64()].members.clone()
+    for member in members {
+        let idx = h.conn_index(member)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()].clone()
+        c.rooms = rt_without_str(c.rooms, name)
+        h.conns[idx.to_u64()] = c.clone()
+        h.emit("room_left", member, c.user, name, "", now_ms)
+    }
+    let out = Vec.new<RoomState>()
+    for r in h.room_list {
+        if r.name != name { out.push(r.clone()) }
+    }
+    h.room_list = out
+    h.emit("room_closed", 0, "", name, "", now_ms)
+    true
+}
+
+fn rt_room_snapshot(r: RoomState) -> Room {
+    Room {
+        name: r.name.clone(),
+        capacity: r.capacity,
+        created_at_ms: r.created_at_ms,
+        members: r.members.clone(),
+    }
+}
+
+pub fn Hub.room(h: Hub, name: str) -> Option<Room> {
+    let ri = h.room_index(name)
+    if ri < 0 { return .None }
+    .Some(rt_room_snapshot(h.room_list[ri.to_u64()].clone()))
+}
+
+pub fn Hub.rooms(h: Hub) -> Vec<Room> {
+    let out = Vec.new<Room>()
+    for r in h.room_list {
+        out.push(rt_room_snapshot(r))
+    }
+    out
+}
+
+pub fn Hub.room_count(h: Hub) -> u64 {
+    h.room_list.len()
+}
+
+pub fn Hub.room_members(h: Hub, name: str) -> Vec<u64> {
+    let ri = h.room_index(name)
+    if ri < 0 { return Vec.new<u64>() }
+    h.room_list[ri.to_u64()].members.clone()
+}
+
+pub fn Hub.room_member_count(h: Hub, name: str) -> u64 {
+    h.room_members(name).len()
+}
+
+// Join a room, auto-creating it with the default capacity when absent.
+// Ok(false) when already a member; Err when full or the connection is
+// unknown/closed.
+pub fn Hub.join(mut h: Hub, id: u64, name: str, now_ms: u64) -> Result<bool, str> {
+    if !valid_name(name) { return .Err("invalid room name: ${name}") }
+    let idx = h.conn_index(id)
+    if idx < 0 { return .Err("unknown connection: ${id}") }
+    if h.conns[idx.to_u64()].closed { return .Err("connection is closed: ${id}") }
+    if rt_contains_str(h.conns[idx.to_u64()].rooms, name) { return .Ok(false) }
+    if h.room_index(name) < 0 {
+        let created = h.create_room(name, 0, now_ms)
+        match created {
+            .Ok(_) => {},
+            .Err(m) => return .Err(m),
+        }
+    }
+    let ri = h.room_index(name).to_u64()
+    let r = h.room_list[ri].clone()
+    if r.capacity > 0 && r.members.len() >= r.capacity {
+        return .Err("room is full: ${name}")
+    }
+    r.members.push(id)
+    h.room_list[ri] = r
+    let c = h.conns[idx.to_u64()].clone()
+    c.rooms.push(name.clone())
+    c.last_seen_ms = now_ms
+    h.conns[idx.to_u64()] = c.clone()
+    h.emit("room_joined", id, c.user, name, status_name(c.status), now_ms)
+    .Ok(true)
+}
+
+pub fn Hub.leave(mut h: Hub, id: u64, name: str, now_ms: u64) -> bool {
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    if !rt_contains_str(c.rooms, name) { return false }
+    c.rooms = rt_without_str(c.rooms, name)
+    h.conns[idx.to_u64()] = c.clone()
+    let ri = h.room_index(name)
+    if ri >= 0 {
+        let r = h.room_list[ri.to_u64()].clone()
+        r.members = rt_without_id(r.members, id)
+        h.room_list[ri.to_u64()] = r
+    }
+    h.emit("room_left", id, c.user, name, "", now_ms)
+    true
+}
+
+pub fn Hub.leave_all(mut h: Hub, id: u64, now_ms: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    let rooms = h.conns[idx.to_u64()].rooms.clone()
+    let n: u64 = 0
+    for room in rooms {
+        if h.leave(id, room, now_ms) { n = n + 1 }
+    }
+    n
+}
+
+pub fn Hub.connection_rooms(h: Hub, id: u64) -> Vec<str> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return Vec.new<str>() }
+    h.conns[idx.to_u64()].rooms.clone()
+}
+
+pub fn Hub.is_member(h: Hub, id: u64, name: str) -> bool {
+    rt_contains_str(h.connection_rooms(id), name)
+}
+
+// ---------- pub/sub topics ----------
+
+pub fn Hub.subscribe(mut h: Hub, id: u64, pattern: str) -> Result<bool, str> {
+    if !valid_pattern(pattern) { return .Err("invalid topic pattern: ${pattern}") }
+    let idx = h.conn_index(id)
+    if idx < 0 { return .Err("unknown connection: ${id}") }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return .Err("connection is closed: ${id}") }
+    if rt_contains_str(c.subscriptions, pattern) { return .Ok(false) }
+    if c.subscriptions.len() >= h.cfg.max_subscriptions_per_connection {
+        return .Err("subscription limit reached")
+    }
+    c.subscriptions.push(pattern.clone())
+    h.conns[idx.to_u64()] = c
+    .Ok(true)
+}
+
+pub fn Hub.unsubscribe(mut h: Hub, id: u64, pattern: str) -> bool {
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    if !rt_contains_str(c.subscriptions, pattern) { return false }
+    c.subscriptions = rt_without_str(c.subscriptions, pattern)
+    h.conns[idx.to_u64()] = c
+    true
+}
+
+pub fn Hub.subscriptions(h: Hub, id: u64) -> Vec<str> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return Vec.new<str>() }
+    h.conns[idx.to_u64()].subscriptions.clone()
+}
+
+// Open connections with at least one pattern matching the topic. A
+// connection matching through several patterns appears once.
+pub fn Hub.subscribers(h: Hub, topic: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    if !valid_topic(topic) { return out }
+    for c in h.conns {
+        if c.closed { continue }
+        for pattern in c.subscriptions {
+            if topic_matches(pattern, topic) {
+                out.push(c.id)
+                break
+            }
+        }
+    }
+    out
+}
+
+pub fn Hub.subscriber_count(h: Hub, topic: str) -> u64 {
+    h.subscribers(topic).len()
+}
+
+// ---------- delivery & backpressure ----------
+
+priv fn Hub.validate_envelope(h: Hub, e: Envelope) -> Result<bool, str> {
+    if !valid_name(e.event) { return .Err("invalid envelope event: ${e.event}") }
+    if !e.room.is_empty() && !valid_name(e.room) {
+        return .Err("invalid envelope room: ${e.room}")
+    }
+    if !e.topic.is_empty() && !valid_topic(e.topic) {
+        return .Err("invalid envelope topic: ${e.topic}")
+    }
+    if e.payload.len() > h.cfg.max_payload_bytes {
+        return .Err("payload exceeds max_payload_bytes")
+    }
+    .Ok(true)
+}
+
+priv fn Hub.prepare(mut h: Hub, e: Envelope, now_ms: u64) -> Envelope {
+    let out = e.clone()
+    out.id = h.next_envelope_id
+    h.next_envelope_id = h.next_envelope_id + 1
+    if out.ts_ms == 0 { out.ts_ms = now_ms }
+    h.sends = h.sends + 1
+    out
+}
+
+// Cut off a slow consumer: out of its rooms, subscriptions and outbox
+// cleared, record kept (closed) until the caller disconnects it.
+priv fn Hub.cut_off(mut h: Hub, id: u64, now_ms: u64) {
+    h.strip_rooms(id, now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return }
+    let c = h.conns[idx.to_u64()].clone()
+    c.subscriptions = Vec.new<str>()
+    c.outbox = Vec.new<Envelope>()
+    c.outbox_bytes = 0
+    c.closed = true
+    c.close_reason = "slow_consumer"
+    c.status = .Offline
+    h.conns[idx.to_u64()] = c.clone()
+    h.disconnected_total = h.disconnected_total + 1
+    h.emit("slow_consumer", id, c.user, "", "slow_consumer", now_ms)
+}
+
+priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: Delivery) {
+    let idx = h.conn_index(id)
+    if idx < 0 { return }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return }
+    d.targeted = d.targeted + 1
+    let size = envelope_size(e)
+    let max_msgs = h.cfg.outbox_max_messages
+    let max_bytes = h.cfg.outbox_max_bytes
+    let fits = c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes
+    if fits {
+        c.outbox.push(e.clone())
+        c.outbox_bytes = c.outbox_bytes + size
+        h.conns[idx.to_u64()] = c
+        d.queued = d.queued + 1
+        h.queued_total = h.queued_total + 1
+        return
+    }
+    // Outbox full (or the envelope alone exceeds the byte cap).
+    if h.cfg.policy is .Disconnect {
+        d.dropped = d.dropped + 1
+        d.disconnected.push(id)
+        h.dropped_total = h.dropped_total + 1
+        h.cut_off(id, now_ms)
+        return
+    }
+    if h.cfg.policy is .CoalesceLatest {
+        // Replace a queued envelope for the same stream in place.
+        let i: u64 = 0
+        loop {
+            if i >= c.outbox.len() { break }
+            let q = c.outbox[i]
+            if q.event == e.event && q.room == e.room && q.topic == e.topic
+                && q.from_user == e.from_user {
+                let old_size = envelope_size(q)
+                if c.outbox_bytes - old_size + size <= max_bytes {
+                    c.outbox_bytes = c.outbox_bytes - old_size + size
+                    c.outbox[i] = e.clone()
+                    h.conns[idx.to_u64()] = c
+                    d.coalesced = d.coalesced + 1
+                    h.coalesced_total = h.coalesced_total + 1
+                    return
+                }
+                break
+            }
+            i = i + 1
+        }
+        d.dropped = d.dropped + 1
+        h.dropped_total = h.dropped_total + 1
+        return
+    }
+    if h.cfg.policy is .DropOldest && size <= max_bytes {
+        // Evict from the head until the new envelope fits.
+        loop {
+            if c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes {
+                break
+            }
+            if c.outbox.is_empty() { break }
+            let evicted = c.outbox[0]
+            c.outbox_bytes = c.outbox_bytes - envelope_size(evicted)
+            c.outbox = c.outbox.slice(1, c.outbox.len())
+            d.dropped = d.dropped + 1
+            h.dropped_total = h.dropped_total + 1
+        }
+        if c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes {
+            c.outbox.push(e.clone())
+            c.outbox_bytes = c.outbox_bytes + size
+            h.conns[idx.to_u64()] = c
+            d.queued = d.queued + 1
+            h.queued_total = h.queued_total + 1
+            return
+        }
+    }
+    // DropNewest, or an envelope that can never fit.
+    d.dropped = d.dropped + 1
+    h.dropped_total = h.dropped_total + 1
+}
+
+priv fn Hub.deliver(mut h: Hub, targets: Vec<u64>, e: Envelope, now_ms: u64) -> Delivery {
+    let prepared = h.prepare(e, now_ms)
+    let d = Delivery {
+        envelope_id: prepared.id,
+        targeted: 0,
+        queued: 0,
+        dropped: 0,
+        coalesced: 0,
+        disconnected: Vec.new<u64>(),
+    }
+    for id in targets {
+        h.enqueue_one(id, prepared, now_ms, mut d)
+    }
+    d
+}
+
+pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let v = h.validate_envelope(e)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    if !h.is_connected(id) { return .Err("unknown or closed connection: ${id}") }
+    .Ok(h.deliver([id], e, now_ms))
+}
+
+// Every open connection belonging to the user (multi-device fan-out).
+pub fn Hub.send_to_user(mut h: Hub, user: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let v = h.validate_envelope(e)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    .Ok(h.deliver(h.user_connections(user), e, now_ms))
+}
+
+// Every open connection on the hub.
+pub fn Hub.broadcast(mut h: Hub, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    h.broadcast_except(0, e, now_ms)
+}
+
+pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let v = h.validate_envelope(e)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let targets = Vec.new<u64>()
+    for c in h.conns {
+        if !c.closed && c.id != exclude_id { targets.push(c.id) }
+    }
+    .Ok(h.deliver(targets, e, now_ms))
+}
+
+pub fn Hub.broadcast_room(mut h: Hub, room: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    h.broadcast_room_except(room, 0, e, now_ms)
+}
+
+// Room fan-out; the envelope's room is set to the target room. The
+// except form is the chat pattern: everyone in the room but the sender.
+pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    if h.room_index(room) < 0 { return .Err("unknown room: ${room}") }
+    let out = e.clone()
+    out.room = room.clone()
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let targets = Vec.new<u64>()
+    for member in h.room_members(room) {
+        if member != exclude_id && h.is_connected(member) {
+            targets.push(member)
+        }
+    }
+    .Ok(h.deliver(targets, out, now_ms))
+}
+
+// Topic fan-out to every matching subscriber; the envelope's topic is
+// set to the publish topic.
+pub fn Hub.publish(mut h: Hub, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    if !valid_topic(topic) { return .Err("invalid topic: ${topic}") }
+    let out = e.clone()
+    out.topic = topic.clone()
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    .Ok(h.deliver(h.subscribers(topic), out, now_ms))
+}
+
+// Publish on behalf of a connection: from_connection/from_user are
+// filled in and the sender's activity clock refreshes. The sender also
+// receives the message when subscribed; use broadcast_room_except for
+// the exclude-the-sender chat pattern.
+pub fn Hub.publish_from(mut h: Hub, id: u64, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let idx = h.conn_index(id)
+    if idx < 0 || h.conns[idx.to_u64()].closed {
+        return .Err("unknown or closed connection: ${id}")
+    }
+    let out = e.clone()
+    out.from_connection = id
+    out.from_user = h.conns[idx.to_u64()].user.clone()
+    let r = h.publish(topic, out, now_ms)
+    match r {
+        .Ok(d) => {
+            let _ = h.touch(id, now_ms)
+            .Ok(d)
+        },
+        .Err(m) => .Err(m),
+    }
+}
+
+// ---------- outbox draining (transport side) ----------
+
+pub fn Hub.outbox_len(h: Hub, id: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    h.conns[idx.to_u64()].outbox.len()
+}
+
+pub fn Hub.outbox_bytes(h: Hub, id: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    h.conns[idx.to_u64()].outbox_bytes
+}
+
+// Take up to `max` queued envelopes (0 = all) in FIFO order for the
+// caller to write to the transport.
+pub fn Hub.drain(mut h: Hub, id: u64, max: u64) -> Vec<Envelope> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return Vec.new<Envelope>() }
+    let c = h.conns[idx.to_u64()].clone()
+    let n = c.outbox.len()
+    if max > 0 && max < n { n = max }
+    let out = c.outbox.slice(0, n)
+    let bytes: u64 = 0
+    for e in out {
+        bytes = bytes + envelope_size(e)
+    }
+    c.outbox = c.outbox.slice(n, c.outbox.len())
+    c.outbox_bytes = c.outbox_bytes - bytes
+    h.conns[idx.to_u64()] = c
+    out
+}
+
+pub fn Hub.peek(h: Hub, id: u64, max: u64) -> Vec<Envelope> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return Vec.new<Envelope>() }
+    let box = h.conns[idx.to_u64()].outbox
+    let n = box.len()
+    if max > 0 && max < n { n = max }
+    box.slice(0, n)
+}
+
+pub fn Hub.clear_outbox(mut h: Hub, id: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    let c = h.conns[idx.to_u64()].clone()
+    let n = c.outbox.len()
+    c.outbox = Vec.new<Envelope>()
+    c.outbox_bytes = 0
+    h.conns[idx.to_u64()] = c
+    n
+}
+
+// ---------- heartbeat & expiry ----------
+
+// Connections idle for at least the heartbeat interval whose last ping
+// is also at least an interval old: the caller sends each a ping (or a
+// WebSocket ping frame) and calls mark_ping_sent.
+pub fn Hub.due_pings(h: Hub, now_ms: u64) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for c in h.conns {
+        if c.closed { continue }
+        if rt_elapsed(now_ms, c.last_seen_ms) >= h.cfg.heartbeat_interval_ms
+            && rt_elapsed(now_ms, c.last_ping_ms) >= h.cfg.heartbeat_interval_ms {
+            out.push(c.id)
+        }
+    }
+    out
+}
+
+pub fn Hub.mark_ping_sent(mut h: Hub, id: u64, now_ms: u64) -> bool {
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return false }
+    c.last_ping_ms = now_ms
+    h.conns[idx.to_u64()] = c
+    true
+}
+
+// When the connection will expire without further activity.
+pub fn Hub.heartbeat_deadline(h: Hub, id: u64) -> Option<u64> {
+    let idx = h.conn_index(id)
+    if idx < 0 { return .None }
+    .Some(h.conns[idx.to_u64()].last_seen_ms + h.cfg.heartbeat_timeout_ms)
+}
+
+// Expire connections silent for longer than the heartbeat timeout:
+// they leave their rooms, emit expired, and are forgotten. Returns the
+// expired ids for the caller to close on its transport.
+pub fn Hub.sweep(mut h: Hub, now_ms: u64) -> Vec<u64> {
+    let expired = Vec.new<u64>()
+    for c in h.conns {
+        if !c.closed && rt_elapsed(now_ms, c.last_seen_ms) > h.cfg.heartbeat_timeout_ms {
+            expired.push(c.id)
+        }
+    }
+    for id in expired {
+        let idx = h.conn_index(id)
+        if idx < 0 { continue }
+        let user = h.conns[idx.to_u64()].user.clone()
+        h.strip_rooms(id, now_ms)
+        h.emit("expired", id, user, "", "heartbeat_timeout", now_ms)
+        let out = Vec.new<ConnState>()
+        for x in h.conns {
+            if x.id != id { out.push(x.clone()) }
+        }
+        h.conns = out
+        h.expired_total = h.expired_total + 1
+    }
+    expired
+}
+
+// ---------- events & stats ----------
+
+// Take up to `max` pending presence events (0 = all), oldest first.
+pub fn Hub.drain_events(mut h: Hub, max: u64) -> Vec<PresenceEvent> {
+    let n = h.events.len()
+    if max > 0 && max < n { n = max }
+    let out = h.events.slice(0, n)
+    h.events = h.events.slice(n, h.events.len())
+    out
+}
+
+pub fn Hub.pending_events(h: Hub) -> u64 {
+    h.events.len()
+}
+
+pub fn Hub.stats(h: Hub) -> HubStats {
+    HubStats {
+        connections: h.open_count(),
+        rooms: h.room_list.len(),
+        sends: h.sends,
+        queued_total: h.queued_total,
+        dropped_total: h.dropped_total,
+        coalesced_total: h.coalesced_total,
+        disconnected_total: h.disconnected_total,
+        expired_total: h.expired_total,
+    }
+}
