@@ -2,9 +2,11 @@
 
 A realtime rooms / presence / pub-sub core with heartbeat, bounded
 per-connection outboxes and four backpressure policies, default-deny
-principal/scope authorization, plus an RFC 6455 WebSocket frame codec
-with a fail-closed, Origin-allowlisted opening handshake — in **pure
-Blood Lang**, with no FFI and no dependencies.
+principal/scope authorization, ack-tracked delivery, reconnect/resume
+with replay, per-connection rate limiting, an RFC 6455 WebSocket frame
+codec with a fail-closed, Origin-allowlisted opening handshake, and a
+Server-Sent Events codec — in **pure Blood Lang**, with no FFI and no
+dependencies.
 
 The core is **transport-agnostic**: the `Hub` owns connection, room,
 presence and subscription state and a bounded outbound queue per
@@ -17,6 +19,8 @@ WebSocket, raw TCP, an in-process channel or a test harness.
 Time is explicit: every operation that needs it takes `now_ms`
 (milliseconds, any epoch the caller chooses), so heartbeat, presence
 expiry and tests are fully deterministic with no clock dependency.
+The hub guards that clock monotonic (below): feed it a monotonic
+source, and a wall-clock step backwards is clamped, not obeyed.
 
 ## Install
 
@@ -96,9 +100,12 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
   `create_room` presets one. `close_room` evicts every member.
 - **Presence** — per-connection status (`Online` / `Away` / `Busy` /
   `Offline`), aggregated per user with online-beats-busy-beats-away
-  ranking, plus a presence-event queue (`connected`, `room_joined`,
-  `status_changed`, `expired`, `slow_consumer`, …) the caller drains
-  to fan out or log.
+  ranking, plus a bounded presence-event queue (`connected`,
+  `room_joined`, `status_changed`, `expired`, `slow_consumer`,
+  `resumed`, …) the caller drains to fan out or log. Room presence is
+  scoped to the room: a member's other rooms and devices never leak
+  into a room snapshot. Events carry a monotonic `seq`; a gap means
+  events were dropped at the cap and presence must be re-snapshotted.
 - **Topic** — a dot-separated publish address (`chat.42.messages`).
   Subscriptions are patterns: `*` matches exactly one segment, a
   trailing `#` matches zero or more (`chat.#`, `chat.*.messages`, `#`).
@@ -141,6 +148,43 @@ their rooms, emit `expired`, are forgotten, and their ids are returned
 for the caller to close on its transport. `heartbeat_deadline(id)`
 gives the expiry instant for scheduling the next sweep.
 
+## Scaling and the clock guard
+
+Lookups never scan the connection table. Connections, rooms, users,
+sessions, revoked sessions, resume snapshots and duplicate-message
+ids live in hash indexes; subscriptions (live and resume-pending)
+live in a segment trie, so `subscribers(topic)` and topic publish
+cost topic depth plus matches, not total subscriptions. Removals
+tombstone in place with amortized compaction — disconnecting one of
+10,000 connections, leaving a 10,000-member room, and dropping the
+oldest presence event are all O(1)-ish instead of scan-and-copy.
+Presence aggregation is a single pass, queued-byte accounting is
+incremental (no per-publish rescan), and revocation/resume pruning
+early-outs until the earliest entry is actually due. `sweep` and
+`due_pings` still walk the table once per call — they are the
+periodic janitor, sized by connections, not by traffic.
+
+The local benchmark builds 10,000 connections (the default cap) in
+one hub — connect/join/subscribe, indexed lookups, topic publish,
+room and full broadcast, drain, mass disconnect — verifying counts
+at every phase:
+
+```bash
+cd examples && blood run --release -- bench
+```
+
+Clock guard: the hub keeps a `now_ms` high-water mark. Every mutating
+operation presents its timestamp to the guard (even one that is then
+refused — the presented time is still the caller's clock); one behind
+the mark is clamped to it and counted in `hub.clock_regressions()`
+(`hub.last_now_ms()` reads the mark). A regressed clock therefore
+cannot backdate activity, resurrect an expired principal, extend a
+resume grace window, prune revocations early, or stamp envelopes and
+presence events in the past. Read-only `due_pings` clamps without
+advancing the mark. Non-zero regressions mean the caller's clock
+stepped backwards or two clocks are being mixed — switch to a
+monotonic source; the guard is the seatbelt, not the steering.
+
 ## API
 
 ### Hub lifecycle and connections
@@ -149,13 +193,15 @@ gives the expiry instant for scheduling the next sweep.
 |---|---|
 | `Hub.new()` / `Hub.with_config(cfg)` | Hub with defaults, or with a `Config` (zero selects the default except `max_connections` / `max_rooms` / `default_room_capacity`, where zero is unlimited; timeout is raised to at least the interval). `hub.config()` returns the effective config. |
 | `hub.connect(principal, now_ms) -> Result<u64, str>` | Register a connection for a verified `Principal` (build with `principal(user, session_id)`, `principal_in_tenant`, `principal_with_scopes`, `principal_grant`, `principal_expiring`); returns its id. Refuses invalid/expired principals, revoked sessions, malformed scopes and connections past `max_connections`. There is no connect-by-user-string. |
-| `hub.revoke_session(session_id, now_ms) -> u64` / `hub.is_revoked(session_id)` | Revoke a token/session: live connections using it are cut and reconnecting with it is refused. Returns connections cut. |
+| `hub.revoke_session(session_id, now_ms) -> u64` / `hub.is_revoked(session_id)` | Revoke a token/session: live connections using it are cut, reconnecting and resuming with it are refused. Returns connections cut. Entries are pruned after `revoked_session_ttl_ms` (set it above the longest credential lifetime) or at an explicit `revoke_session_until(session_id, now_ms, expires_at_ms)`; the store is capped at `max_revoked_sessions`, oldest evicted first and counted. `prune_revoked_sessions(now_ms)` / `revoked_count()` expose the pruning. |
+| `hub.issue_resume_token(id, entropy, now_ms)` / `hub.resume(principal, token, last_seen_id, entropy, now_ms)` | Reconnect/resume, below. |
 | `hub.disconnect_user(user, now_ms, reason) -> u64` | Cut every device of a user without revoking sessions. |
 | `hub.disconnect(id, now_ms, reason) -> bool` | Forget a connection: an open one leaves its rooms and emits `room_left` + `disconnected`; a hub-closed slow consumer is simply forgotten. |
 | `hub.connection(id)` / `hub.connections()` / `hub.all_connections()` | Snapshots (`Connection`): user, status, timestamps, rooms, subscriptions, outbox depth/bytes, closed flag and reason. `connections()` is open only. |
 | `hub.is_connected(id)` / `hub.connection_count()` / `hub.user_connections(user)` | Liveness and multi-device lookup. |
 | `hub.set_status(id, status, now_ms)` | Set presence status; `Ok(true)` when it changed (and a `status_changed` event was emitted). |
 | `hub.touch(id, now_ms) -> bool` | Record inbound activity: refreshes presence and the ping clock. |
+| `hub.last_now_ms()` / `hub.clock_regressions()` | Clock-guard high-water mark and clamped-regression count (see Scaling and the clock guard). |
 
 ### Rooms and presence
 
@@ -167,13 +213,15 @@ gives the expiry instant for scheduling the next sweep.
 | `hub.leave(id, room, now_ms)` / `hub.leave_all(id, now_ms)` | Leave one room / every room. |
 | `hub.room(name)` / `hub.rooms()` / `hub.room_count()` | Room snapshots with capacity, creation time and members. |
 | `hub.room_members(name)` / `hub.room_member_count(name)` / `hub.connection_rooms(id)` / `hub.is_member(id, room)` | Membership inspection. |
-| `hub.presence(room) -> Vec<Presence>` | Aggregated presence of every user in the room. |
-| `hub.presence_of(user)` / `hub.online_users(room)` / `hub.is_online(user)` | Per-user presence across devices. |
-| `hub.drain_events(max)` / `hub.pending_events()` | Take presence events oldest-first (0 = all). |
+| `hub.presence(room) -> Vec<Presence>` | Presence of every visible user in the room, **scoped to the room**: only in-room connections contribute, `rooms` is exactly `[room]`, nothing about other rooms/devices leaks, and a user whose in-room devices are all `Offline` (invisible) is omitted. Safe to fan out to members. |
+| `hub.presence_of(user)` / `hub.online_users(room)` / `hub.is_online(user)` | `presence_of` is the trusted full server view (all devices/rooms; a resume-pending user reads `Away`). `is_online`/`online_users` exclude `Offline` status. Snapshots carry the presence-event `seq` they were taken at. |
+| `hub.drain_events(max)` / `hub.peek_events(max)` / `hub.pending_events()` / `hub.events_dropped()` | Take (or inspect) presence events oldest-first (0 = all). The queue is capped by `max_events`/`max_event_bytes`; overflow drops the oldest, counted in `events_dropped()`, and the `seq` gap tells delta consumers to re-snapshot. |
 
 Room and event names are letters, digits, `_`, `-` plus `.` / `:`
 separators (`chat:42`), at most 128 bytes, with no leading or trailing
-separator — see `valid_name`.
+separator and no consecutive separators (`acme::x`, `acme.:x` are
+invalid, so a name cannot alias a namespace split on the first
+separator) — see `valid_name`.
 
 ### Pub/sub topics
 
@@ -200,7 +248,11 @@ the target user) all overwrite `from_connection` / `from_user` /
 `ts_ms` from the verified principal, whatever the client sent. The
 remaining paths (`send_to`, `send_to_user`, `broadcast`,
 `broadcast_room`, `publish`) are **trusted server operations** —
-never forward a raw client envelope through them.
+never forward a raw client envelope through them. Client paths also
+clear the envelope dimension they do not authorize (a DM/broadcast
+carries no room/topic, a room message no topic, a publish no room),
+so a client cannot enrol another room's or topic's resume-pending
+members as replay recipients by setting those fields.
 
 | Call | Targets |
 |---|---|
@@ -212,15 +264,63 @@ never forward a raw client envelope through them.
 | `hub.publish(topic, env, now_ms)` | Every subscriber matching the topic (trusted server publish); the envelope's topic is set to the publish topic. |
 | `hub.publish_from(id, topic, env, now_ms)` | Client publish: `publish:` scope checked against the topic, sender/timestamp stamped, activity clock refreshed. A subscribed sender also receives it. |
 
+**Rate limiting.** Every client-originated operation (`join`,
+`subscribe`, `set_status`, `touch`, and the client send paths) costs
+one token from a per-connection bucket (`client_rate_per_sec`
+sustained, `client_rate_burst` capacity), except client fan-out
+(broadcast / room broadcast / publish), which costs one extra token
+per 128 targets, capped at the burst capacity; excess operations are
+refused with `rate limit exceeded` and counted in
+`stats().rate_limited_total`. A ping flood therefore cannot buy
+unbounded pong work or keep itself alive: refused `touch` calls do
+not refresh the heartbeat clock. Trusted server sends are not rate
+limited. Per-user device and per-connection room caps
+(`max_connections_per_user`, `max_rooms_per_connection`) and a
+hub-wide queued-byte budget (`global_outbox_max_bytes`, drops counted
+in the `Delivery`) bound the remaining amplification.
+
+**Duplicate suppression.** On client send paths a non-empty
+`correlation_id` is the client's message id and must be unique per
+user within the last 1024 accepted; a retry after a lost ack is
+refused instead of delivered twice. Mint a fresh id per message.
+
+**Reconnect/resume.** `hub.issue_resume_token(id, entropy, now_ms)`
+mints a single-use resume token for a live connection from at least
+16 bytes of caller-supplied CSPRNG entropy (only its SHA-256 digest
+is stored; issuing rotates). On disconnect/expiry/cut-off the hub
+snapshots rooms, subscriptions and undelivered envelopes, and keeps
+a bounded replay log of what each user was targeted at — including
+room/topic traffic and DMs that arrive while they are away. Within
+`resume_grace_ms`, `hub.resume(principal, token, last_seen_id,
+entropy, now_ms)` reconnects the same user+session (wrong principal,
+revoked session, expired grace and reused tokens are all refused),
+restores only the rooms/subscriptions the new principal's scopes
+still authorize (the tenant must also match the snapshot), replays
+only room/topic envelopes the new scopes still authorize, caps the
+replay placed in the outbox by the outbox and hub-wide byte budgets
+(oldest trimmed, signalled via `resync_required`), and returns the
+missed envelopes deduplicated and
+ordered in the new outbox for ack-tracked redelivery, plus the
+rotated token. If the gap exceeded the replay caps,
+`resync_required` is set and the replay must not be trusted as
+complete. During the grace window the user reads `Away` instead of
+flapping offline/online. `disconnect_user` and `revoke_session`
+purge resume snapshots, so logout/revocation cannot be undone by a
+token. Rooms auto-created by `join` are garbage-collected when their
+last member leaves (explicitly created rooms persist), so room-name
+churn cannot exhaust `max_rooms`.
+
 ### Outbox, heartbeat, stats
 
 | Call | Meaning |
 |---|---|
-| `hub.drain(id, max)` / `hub.peek(id, max)` | Take (or inspect) up to `max` queued envelopes FIFO, 0 = all. |
+| `hub.drain(id, max)` / `hub.peek(id, max)` | Take (or inspect) up to `max` queued envelopes FIFO, 0 = all. `drain` is destructive (at-most-once if the write then fails); prefer the ack path. |
+| `hub.take_for_delivery(id, max)` / `hub.ack(id, envelope_id)` / `hub.ack_through(id, envelope_id)` / `hub.nack(id, envelope_id)` / `hub.requeue_inflight(id)` | Ack-tracked delivery: envelopes move into a bounded inflight window (`inflight_max_messages`) and leave hub memory only on ack. `nack`/`requeue_inflight` return failed writes to the head of the outbox in order; unacked envelopes ride the resume snapshot on disconnect. Forged/duplicate acks are refused. `inflight_len`/`inflight_bytes` inspect the window. |
 | `hub.outbox_len(id)` / `hub.outbox_bytes(id)` / `hub.clear_outbox(id)` | Outbox depth, encoded bytes, discard. |
 | `hub.due_pings(now_ms)` / `hub.mark_ping_sent(id, now_ms)` | Heartbeat scheduling. |
 | `hub.heartbeat_deadline(id)` / `hub.sweep(now_ms) -> Vec<u64>` | Expiry instant; expire silent connections — and principal-expired or revoked ones regardless of heartbeat — and return their ids. |
-| `hub.stats() -> HubStats` | Connection/room counts and lifetime sends, queued, dropped, coalesced, disconnected and expired totals. |
+| `hub.stats() -> HubStats` | Connection/room counts, lifetime sends/queued/dropped/coalesced/disconnected/expired totals, plus events dropped, rate-limited, acked, resumed and revoked-pruned counters, pending events, live queued bytes, and revoked/resume store sizes. |
+| `hub.prune_closed(now_ms)` | Forget hub-closed slow-consumer records older than the heartbeat timeout (also run by `sweep`). Closed records count against `max_connections` until pruned or disconnected, so cut-off churn is bounded. |
 
 ### Envelope codec
 
@@ -245,7 +345,18 @@ including `\uXXXX` surrogate pairs round-trip, as do unicode payloads.
 `default_config()` returns: 10,000 max connections, 1,000 max rooms,
 unlimited default room capacity, 100 subscriptions per connection,
 64 KiB max payload, outbox caps of 256 messages / 256 KiB,
-30 s heartbeat interval, 90 s heartbeat timeout, `.DropOldest` policy.
+30 s heartbeat interval, 90 s heartbeat timeout, `.DropOldest` policy,
+4,096 presence events / 1 MiB, 32 connections per user, 64 rooms per
+connection, a 60/s + 120-burst client rate limit, a 64 MiB global
+outbox budget, a 256-message inflight window, a 512-message / 1 MiB
+replay log, a 120 s resume grace window, and revoked-session memory
+of 24 h / 100,000 entries. Zero selects the default for every field
+except `max_connections` / `max_rooms` / `default_room_capacity`
+(unlimited); absurd values are clamped to ceilings so a fat-fingered
+config cannot become a memory-exhaustion switch. Envelopes carry an
+optional `stream_id` (`envelope_with_stream`): `CoalesceLatest` only
+coalesces within the same event/room/topic/sender/stream, so two
+server sources must set distinct stream ids.
 `policy_name` / `parse_policy` and `status_name` / `parse_status`
 convert the enums to and from their wire names (`drop_oldest`,
 `coalesce_latest`, `online`, …).
@@ -295,6 +406,19 @@ straddle fragments). `in_fragment()` reports partial state. A
 `WsMessage` carries `opcode`, raw `payload`, and validated `text` for
 text messages.
 
+Frames are re-validated in the reassembler, not trusted: a hand-built
+`WsFrame` with an unknown opcode, a fragmented or oversized control
+frame, or a bad close payload is refused exactly as the wire decoder
+would refuse it. `WsReassembler.new_limited(max_bytes, max_fragments,
+fragment_timeout_ms)` adds a fragment-count cap (default 1024, so a
+1-byte-fragment slowloris dies early) and a deadline enforced by
+`push_at(frame, now_ms)`. Any error poisons the reassembler and drops
+buffered payload; further pushes fail until `reset()`, so a message
+can never be assembled across a protocol violation.
+`ws_mask_key_from_entropy(entropy)` derives a client masking key from
+at least 16 bytes of caller CSPRNG entropy — draw fresh entropy per
+frame, never reuse or hard-code a key.
+
 ### Opening handshake
 
 | Call | Meaning |
@@ -318,6 +442,29 @@ hub that forgot to configure its allowlist. Refusals happen before
 any `101` is written; the caller then authenticates the request and
 connects the verified `Principal`.
 
+## Server-Sent Events codec
+
+`sse.blood` is the one-way server→client transport: take envelopes
+from an outbox, `sse_encode_envelope` each one, write the block.
+The SSE `id:` is the envelope id, so a reconnecting client's
+`Last-Event-ID` header maps directly onto `Hub.resume`'s
+`last_seen_id`.
+
+| Call | Meaning |
+|---|---|
+| `sse_encode(event, id, data)` / `sse_encode_envelope(env)` | One SSE block. Event names must pass `valid_name`, ids must be plain tokens, and data is split into one `data:` line per payload line — a payload containing `\n\ndata: forged` cannot inject a second event. |
+| `sse_parse_envelope(sse_event)` | Decode back to an envelope, refusing an SSE id/event that disagrees with the envelope inside. |
+| `SseParser.new(max_event_bytes)` / `parser.push(chunk)` / `parser.reset()` | Incremental parser for arbitrary chunk splits; the partial block is capped and an overflow poisons the parser until reset. Comments, `retry:` and unknown fields follow the spec. |
+| `sse_heartbeat()` / `sse_comment(text)` / `sse_retry(ms)` | Comment heartbeat, sanitized comment (control characters refused), reconnection-delay hint (capped). |
+| `sse_response_headers(origin, allowed_origins)` | The `200 text/event-stream` head under the same Origin policy as the WebSocket handshake: an allowlist requires an exact Origin match (echoed in `Access-Control-Allow-Origin`, never `*`); no allowlist refuses any Origin. |
+| `sse_last_event_id(headers)` | Strict `Last-Event-ID` extraction: absent reads 0; duplicate/malformed/non-numeric is an error, never a silent replay-everything reset. |
+
+Authenticate the SSE request in the auth layer and connect the
+verified `Principal` before streaming. `EventSource` cannot set
+`Authorization` headers, so use cookie auth plus the Origin check,
+or a header-capable fetch client with a short-lived token; never put
+a long-lived token in the URL query string.
+
 ## Putting it together
 
 A WebSocket server loop around the hub looks like this: validate the
@@ -337,8 +484,16 @@ authorized client paths only — `hub.join` / `hub.subscribe` /
 token compromise call `hub.revoke_session`. On a timer, send `ws_encode_ping` to `hub.due_pings`,
 close the transports `hub.sweep` expires, and after every send drain
 each touched outbox with `ws_encode_text(encode_envelope(env))`,
-closing any connection a `Delivery` lists in `disconnected`. Presence
-events from `hub.drain_events` broadcast to the affected rooms.
+closing any connection a `Delivery` lists in `disconnected` — or,
+for at-least-once delivery, `hub.take_for_delivery` each outbox, write,
+then `hub.ack` (and `hub.nack` on write failure). Issue each client a
+resume token (`hub.issue_resume_token` with fresh CSPRNG entropy) so a
+dropped transport can `hub.resume` with its last seen envelope id and
+receive exactly what it missed; over SSE the same cursor arrives as
+`Last-Event-ID`. Presence events from `hub.drain_events` broadcast to
+the affected rooms, using room-scoped `hub.presence(room)` snapshots;
+a `seq` gap in the event stream means re-snapshot instead of applying
+deltas.
 
 ## Example
 
@@ -358,6 +513,7 @@ presence in chat:42 = 2 users
 budi outbox drained=2
 ws frame status=ok consumed=140 of 140 bytes
 round-trip event=chat.message room=chat:42 payload=halo semua
+sse bytes=166
 accept=s3pPLMBiTxaQ9kYGzzhZRbK+xOo=
 expired=1 remaining=1 presence=1
 stats sends=2 queued=2 dropped=0 expired=1
@@ -367,8 +523,9 @@ stats sends=2 queued=2 dropped=0 expired=1
 
 ```bash
 blood check
-blood test    # 47 tests
+blood test --release    # 94 tests
 cd examples && blood run     # example above
+cd examples && blood run --release -- bench   # 10k-connection benchmark
 ```
 
 The core tests cover principal/scope authorization (default-deny,
@@ -388,7 +545,30 @@ modes, fail-closed protocol violations, ping/pong/close handling and
 close-code validity, fragmentation reassembly with interleaved control
 frames and UTF-8 straddling fragments, and upgrade-request validation
 including the Origin allowlist (CSWSH), duplicate-header, request-line,
-Host, size-cap and subprotocol-offer refusals.
+Host, size-cap and subprotocol-offer refusals. The hardening tests add
+negative coverage for every limit above: event-queue count/byte caps
+with seq gaps, closed-record and room churn bounds, rate-limit floods
+(including ping floods) and refill, ack-window exhaustion, forged
+acks and nack redelivery, coalesce stream separation, the global
+outbox budget, duplicate correlation ids, presence room-scoping and
+offline semantics, resume replay-once with wrong-principal/expired/
+revoked/reused-token refusals and resync signalling, revoked-session
+TTL pruning and cap eviction, disconnect-reason injection, reassembler
+hand-built-frame refusal, poisoning, fragment caps and deadlines,
+mask-key entropy requirements, and SSE injection, parser caps, Origin
+policy and Last-Event-ID strictness. The scaling tests cover topic-trie
+matching under unsubscribe/disconnect churn, monotonic-clock clamping
+(backdated touch/connect/sweep/send), index consistency and
+queued-byte accounting under churn, revoked-index eviction, multi-user
+resume replay through the resume topic index, and a 1,200-connection
+smoke; the 10,000-connection benchmark lives in `examples/`. The
+differential security tests cover client room/topic spoofing into
+resume replay, resume tenant/scope-downgrade withholding, offline
+presence invisibility, resume outbox caps, duplicate
+Cookie/Authorization handshake headers and ambiguous request paths,
+consecutive-separator names, Disconnect-policy cut-off under a full
+global budget, past-grace presence, correlation-id burning by invalid
+publishes, normalized SSE Origin echo, and fan-out rate cost.
 
 Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
 

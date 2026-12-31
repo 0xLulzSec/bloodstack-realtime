@@ -32,6 +32,20 @@ namespace bloodstack_realtime
 // remaining send paths (send_to, send_to_user, broadcast,
 // broadcast_room, publish) are trusted server operations: never
 // forward a raw client envelope through them.
+//
+// Scaling: lookups never scan the connection table. Connections,
+// rooms, users, sessions and revoked sessions live in hash indexes,
+// subscriptions in a segment trie (exact / `*` / trailing `#`), and
+// removals tombstone in place with amortized compaction, so connect,
+// publish, presence and disconnect stay flat as the hub grows toward
+// the 10k-connection benchmark in examples/ (`blood run -- bench`).
+//
+// Clock: `now_ms` is guarded monotonic. The hub keeps a high-water
+// mark; a regressed timestamp (wall-clock step, NTP correction, a
+// caller mixing clocks) is clamped to the mark and counted in
+// `clock_regressions()` instead of backdating activity, resurrecting
+// an expired principal, or pruning revocations early. Feed the hub a
+// monotonic clock; the guard is the seatbelt, not the steering.
 
 // ---------- public value types ----------
 
@@ -261,6 +275,68 @@ pub fn principal_can_broadcast(p: Principal) -> bool {
     rt_scopes_allow(p.scopes, "broadcast", "")
 }
 
+// Tenant-scope enforcement. The hub does not partition itself by
+// tenant: `tenant` alone grants and denies nothing, so a principal
+// minted with tenant "acme" and a `join:*` (or `join:globex:*`) scope
+// could otherwise walk into another tenant's rooms. A scope is
+// tenant-bound when its value is namespaced under the principal's
+// tenant with an unambiguous separator:
+//
+//   join:<tenant> / join:<tenant>:<room> / join:<tenant>:*
+//   subscribe:<tenant> / subscribe:<tenant>.<pattern>
+//   publish:<tenant> / publish:<tenant>.<pattern>
+//   send:<tenant>:<user>   (user ids must be tenant-prefixed)
+//
+// `broadcast:*` is never tenant-bound (it reaches every tenant on the
+// hub; use a tenant room/topic instead), and neither are `join:*`,
+// `subscribe:#`, `publish:#` or `send:*`. The tenant itself must be a
+// single name segment (no `.`/`:`), so the prefix split is exact and
+// tenant "acme" cannot alias "acme2" or "acme:evil".
+pub fn principal_tenant_scopes_bound(p: Principal) -> bool {
+    if p.tenant.is_empty() || !valid_name(p.tenant) { return false }
+    if p.tenant.contains(".") || p.tenant.contains(":") { return false }
+    for scope in p.scopes {
+        if !valid_scope(scope) { return false }
+        let parts = rt_scope_parts(scope)
+        let kind = parts.0
+        let value = parts.1
+        if kind == "join" || kind == "send" {
+            if value != p.tenant
+                && !value.starts_with("${p.tenant}:") {
+                return false
+            }
+            // join:<tenant> alone is a bound room; send must name a
+            // tenant-prefixed user, not the bare tenant.
+            if kind == "send" && value == p.tenant { return false }
+        } else if kind == "subscribe" || kind == "publish" {
+            if value != p.tenant
+                && !value.starts_with("${p.tenant}.") {
+                return false
+            }
+        } else {
+            return false
+        }
+    }
+    true
+}
+
+// Auth-layer gate: returns the principal unchanged when every scope
+// is tenant-bound (above), or an error naming the first problem. Call
+// it before connect in a multi-tenant deployment, or set
+// Config.require_tenant_scoped_principals to have the hub enforce the
+// same check at connect/resume so a forgotten call fails closed.
+pub fn principal_require_tenant_scopes(p: Principal) -> Result<Principal, str> {
+    if p.tenant.is_empty() {
+        return .Err("tenant-scoped principal requires a tenant")
+    }
+    if !principal_tenant_scopes_bound(p) {
+        return .Err(
+            "principal scopes are not bound to tenant: ${p.tenant}",
+        )
+    }
+    .Ok(p.clone())
+}
+
 fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
     if !rt_valid_user(p.user) { return .Err("invalid user id") }
     if !p.tenant.is_empty() && !valid_name(p.tenant) {
@@ -272,7 +348,7 @@ fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
     let i: u64 = 0
     loop {
         if i >= p.session_id.len() { break }
-        if p.session_id.byte(i) < 32 {
+        if p.session_id.byte(i) < 32 || p.session_id.byte(i) == 127 {
             return .Err("invalid session id")
         }
         i = i + 1
@@ -287,9 +363,10 @@ fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
     .Ok(true)
 }
 
-// Hub limits and timing. A zero max_connections, max_rooms or
-// default_room_capacity means unlimited; a zero anywhere else selects
-// the documented default (see default_config).
+// Hub limits and timing. A zero max_connections, max_rooms,
+// default_room_capacity or max_connections_per_tenant means
+// unlimited; a zero anywhere else selects the documented default
+// (see default_config).
 pub struct Config {
     pub max_connections: u64
     pub max_rooms: u64
@@ -301,6 +378,51 @@ pub struct Config {
     pub heartbeat_interval_ms: u64
     pub heartbeat_timeout_ms: u64
     pub policy: BackpressurePolicy
+    // Presence-event queue caps (count and approximate bytes). Overflow
+    // drops the oldest events and counts them; it never grows unbounded.
+    pub max_events: u64
+    pub max_event_bytes: u64
+    // Per-user device cap and per-connection room cap.
+    pub max_connections_per_user: u64
+    pub max_rooms_per_connection: u64
+    // Token bucket for client-originated operations, per connection:
+    // sustained rate plus burst capacity.
+    pub client_rate_per_sec: u64
+    pub client_rate_burst: u64
+    // Hub-wide queued+inflight byte budget across every outbox.
+    pub global_outbox_max_bytes: u64
+    // Ack window: envelopes handed to the transport but not yet acked.
+    pub inflight_max_messages: u64
+    // Reconnect/resume: replay-log caps, how long a disconnected
+    // session may resume, and how many resume snapshots are kept.
+    pub replay_max_messages: u64
+    pub replay_max_bytes: u64
+    pub resume_grace_ms: u64
+    pub max_resume_sessions: u64
+    // Revoked-session memory: entries are pruned after this TTL (which
+    // must exceed the longest credential lifetime) and the store is
+    // capped, evicting the oldest entries first.
+    pub revoked_session_ttl_ms: u64
+    pub max_revoked_sessions: u64
+    // Connect-churn fairness. A per-(tenant,user) token bucket bounds
+    // sequential connect/disconnect churn by one principal (presence
+    // event eviction, resume-snapshot eviction, allocation churn)
+    // even though the concurrent per-user cap is never hit; the
+    // bucket survives disconnect. Resume reconnects are exempt (the
+    // token already proved a prior connection). Zero selects the
+    // default.
+    pub connect_rate_per_sec: u64
+    pub connect_rate_burst: u64
+    // Concurrent open-connection cap per tenant, so one tenant cannot
+    // fill max_connections and starve the rest. Zero = unlimited
+    // (the default); untenanted principals share the empty-tenant
+    // bucket when a cap is set.
+    pub max_connections_per_tenant: u64
+    // When true, connect/resume refuse any principal whose scopes are
+    // not all tenant-bound (principal_tenant_scopes_bound), including
+    // untenanted principals. Default false: single-tenant hubs and
+    // global-scope service principals keep working unchanged.
+    pub require_tenant_scoped_principals: bool
 }
 
 pub fn default_config() -> Config {
@@ -315,6 +437,24 @@ pub fn default_config() -> Config {
         heartbeat_interval_ms: 30000,
         heartbeat_timeout_ms: 90000,
         policy: .DropOldest,
+        max_events: 4096,
+        max_event_bytes: 1048576,
+        max_connections_per_user: 32,
+        max_rooms_per_connection: 64,
+        client_rate_per_sec: 60,
+        client_rate_burst: 120,
+        global_outbox_max_bytes: 67108864,
+        inflight_max_messages: 256,
+        replay_max_messages: 512,
+        replay_max_bytes: 1048576,
+        resume_grace_ms: 120000,
+        max_resume_sessions: 10000,
+        revoked_session_ttl_ms: 86400000,
+        max_revoked_sessions: 100000,
+        connect_rate_per_sec: 10,
+        connect_rate_burst: 20,
+        max_connections_per_tenant: 0,
+        require_tenant_scoped_principals: false,
     }
 }
 
@@ -332,6 +472,10 @@ pub struct Envelope {
     pub payload: str
     pub ts_ms: u64
     pub correlation_id: str
+    // Explicit stream identity for CoalesceLatest: envelopes coalesce
+    // only within the same stream, so two server sources emitting the
+    // same event never overwrite each other. Empty = unstreamed.
+    pub stream_id: str
 }
 
 pub fn envelope(event: str, payload: str) -> Envelope {
@@ -345,7 +489,14 @@ pub fn envelope(event: str, payload: str) -> Envelope {
         payload: payload.clone(),
         ts_ms: 0,
         correlation_id: "",
+        stream_id: "",
     }
+}
+
+pub fn envelope_with_stream(e: Envelope, stream_id: str) -> Envelope {
+    let out = e.clone()
+    out.stream_id = stream_id.clone()
+    out
 }
 
 pub fn envelope_in_room(event: str, room: str, payload: str) -> Envelope {
@@ -411,9 +562,19 @@ pub struct Room {
 pub struct Presence {
     pub user: str
     pub status: PresenceStatus
+    // Connection ids: populated only by the trusted presence_of()
+    // server view. Room presence() — the snapshot documented as safe
+    // to fan out to members — always leaves this empty: connection
+    // ids are hub-monotonic handles other members could target
+    // (DM/ack/drain-style calls keyed by id) and their count leaks
+    // exact device count.
     pub connections: Vec<u64>
     pub rooms: Vec<str>
     pub last_seen_ms: u64
+    // Sequence of the most recent presence event when this snapshot
+    // was taken; compare with PresenceEvent.seq to detect missed
+    // deltas (a gap means re-snapshot, do not guess).
+    pub seq: u64
 }
 
 // A presence lifecycle event for the caller to fan out or log. Kind is
@@ -426,9 +587,12 @@ pub struct PresenceEvent {
     pub room: str
     pub status: str
     pub ts_ms: u64
+    // Hub-monotonic sequence, starting at 1. A jump between drained
+    // events means events were dropped at the queue cap: re-snapshot
+    // presence instead of applying deltas blindly.
+    pub seq: u64
 }
 
-@derive(Copy)
 pub struct HubStats {
     pub connections: u64
     pub rooms: u64
@@ -438,6 +602,31 @@ pub struct HubStats {
     pub coalesced_total: u64
     pub disconnected_total: u64
     pub expired_total: u64
+    pub events_dropped_total: u64
+    pub rate_limited_total: u64
+    pub acked_total: u64
+    pub resumed_total: u64
+    pub revoked_pruned_total: u64
+    pub pending_events: u64
+    pub queued_bytes: u64
+    pub revoked_sessions: u64
+    pub resume_sessions: u64
+}
+
+// Outcome of a successful resume: the new connection, the rotated
+// resume token for the next reconnect, and the envelopes the client
+// missed (already moved into the new connection's inflight window —
+// write them first, then ack; nack/requeue on write failure).
+// `resync_required` means the gap exceeded the replay buffer: the
+// replay is partial and the client must re-snapshot application
+// state instead of trusting it as complete.
+pub struct ResumeResult {
+    pub connection_id: u64
+    pub resume_token: str
+    pub replay: Vec<Envelope>
+    pub resync_required: bool
+    pub rooms_restored: u64
+    pub subscriptions_restored: u64
 }
 
 // ---------- internal state ----------
@@ -457,31 +646,189 @@ struct ConnState {
     subscriptions: Vec<str>
     outbox: Vec<Envelope>
     outbox_bytes: u64
+    inflight: Vec<Envelope>
+    inflight_bytes: u64
     closed: bool
     close_reason: str
+    closed_at_ms: u64
+    rate_tokens_milli: u64
+    rate_last_ms: u64
+    // Separate bucket for ack/drain abuse (forged acks, empty drains,
+    // nack/requeue cycles): independent of the client-operation
+    // bucket so a publish flood cannot block legitimate acks and an
+    // ack flood cannot block publishes. Same configured rate/burst.
+    ack_rate_tokens_milli: u64
+    ack_rate_last_ms: u64
+    resume_token_hash: str
+    // Tombstone: forgotten records stay in the Vec (indexes of the
+    // survivors do not move) until amortized compaction rebuilds it.
+    forgotten: bool
 }
 
 struct RoomState {
     name: str
     capacity: u64
     created_at_ms: u64
+    // Member slots in join order; a departed member's slot is zeroed
+    // (member_pos finds it in O(1)) and filtered out of snapshots, so
+    // leaving a 10k-member room is not a 10k scan-and-copy.
     members: Vec<u64>
+    member_pos: Map<u64, u64>
+    member_count: u64
+    // Explicitly created rooms persist while empty; rooms auto-created
+    // by join are garbage-collected when their last member leaves, so
+    // room-name churn cannot permanently exhaust max_rooms.
+    persistent: bool
+    gone: bool
+}
+
+// One subscription in the topic trie. `pattern` is kept so a stale
+// entry (unsubscribed / disconnected since) can be recognized and
+// filtered at collect time; the trie is rebuilt once stale entries
+// outnumber live ones, so churn cannot grow it without bound.
+struct TopicEntry {
+    id: u64
+    pattern: str
+}
+
+// Segment-trie node: literal children by segment, one `*` child
+// (0 = none; node 0 is the root), patterns ending exactly here, and
+// patterns ending in `.#` here (matching any remaining suffix,
+// including none). Collecting a topic walks exact+`*` branches only:
+// cost follows topic depth and matches, never total subscriptions.
+struct TopicNode {
+    children: Map<str, u64>
+    star: u64
+    exact: Vec<TopicEntry>
+    hash: Vec<TopicEntry>
+}
+
+fn rt_topic_node() -> TopicNode {
+    TopicNode {
+        children: Map.new<str, u64>(),
+        star: 0,
+        exact: Vec.new<TopicEntry>(),
+        hash: Vec.new<TopicEntry>(),
+    }
+}
+
+struct RevokedSession {
+    session_id: str
+    expires_at_ms: u64
+}
+
+// Snapshot of a disconnected connection that may resume within the
+// grace window. The resume token itself is never stored, only its
+// SHA-256 hex digest.
+struct ResumeState {
+    user: str
+    tenant: str
+    session_id: str
+    token_hash: str
+    rooms: Vec<str>
+    subscriptions: Vec<str>
+    status: PresenceStatus
+    last_seen_ms: u64
+    disconnected_at_ms: u64
+    undelivered: Vec<Envelope>
+    truncated: bool
+    gone: bool
+}
+
+// One replay-log entry: the envelope plus the users it was targeted
+// at, so resume can return exactly what a user missed.
+struct ReplayEntry {
+    envelope: Envelope
+    recipients: Vec<str>
+    bytes: u64
+}
+
+// A client message id already accepted, for duplicate suppression.
+struct SeenMessage {
+    user: str
+    correlation_id: str
+}
+
+// Per-(tenant,user) connect token bucket, retained across disconnect
+// so sequential churn cannot reset it by reconnecting. The store is
+// capped (oldest evicted) so distinct-principal churn cannot grow it
+// without bound; eviction merely resets that principal's allowance.
+struct ConnectBucket {
+    key: str
+    tokens_milli: u64
+    last_ms: u64
 }
 
 pub struct Hub {
     cfg: Config
     conns: Vec<ConnState>
+    // Hash indexes over conns/room_list: id, room name, user (open
+    // connections), session (every record, for revocation).
+    conn_pos: Map<u64, u64>
+    user_pos: Map<str, Vec<u64>>
+    session_pos: Map<str, Vec<u64>>
+    open_count_n: u64
+    closed_count_n: u64
+    forgotten_count: u64
     room_list: Vec<RoomState>
+    room_pos: Map<str, u64>
+    room_count_n: u64
+    gone_rooms: u64
+    // Subscription segment trie (root at 0) plus live/stale accounting.
+    topic_nodes: Vec<TopicNode>
+    live_subs: u64
+    trie_entries: u64
     events: Vec<PresenceEvent>
-    revoked_sessions: Vec<str>
+    events_head: u64
+    events_bytes: u64
+    next_event_seq: u64
+    revoked_sessions: Vec<RevokedSession>
+    revoked_head: u64
+    revoked_pos: Map<str, u64>
+    revoked_min_expiry: u64
+    resume_sessions: Vec<ResumeState>
+    resume_head: u64
+    resume_live: u64
+    resume_by_token: Map<str, u64>
+    resume_by_session: Map<str, u64>
+    resume_by_user: Map<str, Vec<u64>>
+    resume_by_room: Map<str, Vec<str>>
+    resume_topic_nodes: Vec<TopicNode>
+    resume_index_live: u64
+    resume_index_entries: u64
+    resume_min_disconnected: u64
+    replay: Vec<ReplayEntry>
+    replay_head: u64
+    replay_bytes: u64
+    replay_floor_id: u64
+    seen_messages: Vec<SeenMessage>
+    seen_head: u64
+    seen_pos: Map<str, bool>
+    queued_bytes_total: u64
+    last_now_ms: u64
+    clock_regressions_total: u64
+    rate_bypass: bool
+    // Open connections per tenant (fairness cap) and the bounded
+    // per-(tenant,user) connect-churn buckets.
+    tenant_open: Map<str, u64>
+    connect_buckets: Vec<ConnectBucket>
+    connect_buckets_head: u64
+    connect_bucket_pos: Map<str, u64>
+    connect_rate_bypass: bool
     next_connection_id: u64
     next_envelope_id: u64
+    resume_counter: u64
     sends: u64
     queued_total: u64
     dropped_total: u64
     coalesced_total: u64
     disconnected_total: u64
     expired_total: u64
+    events_dropped_total: u64
+    rate_limited_total: u64
+    acked_total: u64
+    resumed_total: u64
+    revoked_pruned_total: u64
 }
 
 // ---------- validation helpers ----------
@@ -496,11 +843,17 @@ fn rt_is_name_byte(b: u8) -> bool {
 pub fn valid_name(s: str) -> bool {
     if s.is_empty() || s.len() > 128 { return false }
     let i: u64 = 0
+    let prev_sep = false
     loop {
         if i >= s.len() { break }
         let b = s.byte(i)
         if !rt_is_name_byte(b) && b != 46 && b != 58 { return false }
-        if (b == 46 || b == 58) && (i == 0 || i + 1 >= s.len()) { return false }
+        let sep = b == 46 || b == 58
+        // No leading/trailing or consecutive separators: "acme::secret"
+        // and "acme.:secret" must not alias a tenant/room namespace
+        // split on the first separator downstream.
+        if sep && (i == 0 || i + 1 >= s.len() || prev_sep) { return false }
+        prev_sep = sep
         i = i + 1
     }
     true
@@ -508,10 +861,13 @@ pub fn valid_name(s: str) -> bool {
 
 fn rt_valid_user(s: str) -> bool {
     if s.is_empty() || s.len() > 128 { return false }
+    // No leading/trailing whitespace: "admin " must not display as
+    // the distinct-but-identical-looking user "admin".
+    if s.byte(0) <= 32 || s.byte(s.len() - 1) <= 32 { return false }
     let i: u64 = 0
     loop {
         if i >= s.len() { break }
-        if s.byte(i) < 32 { return false }
+        if s.byte(i) < 32 || s.byte(i) == 127 { return false }
         i = i + 1
     }
     true
@@ -639,7 +995,12 @@ fn rt_json_escape(s: str) -> str {
 // {"v":1,"id":N,"event":"..","room":"..","topic":"..","from":N,
 //  "user":"..","payload":"..","ts":N,"corr":".."}
 pub fn encode_envelope(e: Envelope) -> str {
-    "{\"v\":1,\"id\":${e.id},\"event\":\"${rt_json_escape(e.event)}\",\"room\":\"${rt_json_escape(e.room)}\",\"topic\":\"${rt_json_escape(e.topic)}\",\"from\":${e.from_connection},\"user\":\"${rt_json_escape(e.from_user)}\",\"payload\":\"${rt_json_escape(e.payload)}\",\"ts\":${e.ts_ms},\"corr\":\"${rt_json_escape(e.correlation_id)}\"}"
+    let out = "{\"v\":1,\"id\":${e.id},\"event\":\"${rt_json_escape(e.event)}\",\"room\":\"${rt_json_escape(e.room)}\",\"topic\":\"${rt_json_escape(e.topic)}\",\"from\":${e.from_connection},\"user\":\"${rt_json_escape(e.from_user)}\",\"payload\":\"${rt_json_escape(e.payload)}\",\"ts\":${e.ts_ms},\"corr\":\"${rt_json_escape(e.correlation_id)}\""
+    if !e.stream_id.is_empty() {
+        out.push(",\"stream\":\"${rt_json_escape(e.stream_id)}\"")
+    }
+    out.push("}")
+    out
 }
 
 pub fn envelope_size(e: Envelope) -> u64 {
@@ -794,6 +1155,12 @@ fn RtJson.number(mut c: RtJson) -> Result<u64, str> {
 // Strict decode of the version-1 wire form. Unknown or duplicate keys,
 // a wrong version, trailing bytes and malformed strings all fail.
 pub fn decode_envelope(text: str) -> Result<Envelope, str> {
+    // Reject oversized input before parsing: the payload cap is at
+    // most 1 MiB (see rt_normalize), so 2 MiB of wire text is already
+    // more than any legitimate envelope.
+    if text.len() > 2097152 {
+        return .Err("envelope text exceeds 2097152 bytes")
+    }
     let c = RtJson { s: text.clone(), pos: 0 }
     let e = envelope("", "")
     let seen = Vec.new<str>()
@@ -819,7 +1186,8 @@ pub fn decode_envelope(text: str) -> Result<Envelope, str> {
             else if key == "from" { e.from_connection = n }
             else { e.ts_ms = n }
         } else if key == "event" || key == "room" || key == "topic"
-            || key == "user" || key == "payload" || key == "corr" {
+            || key == "user" || key == "payload" || key == "corr"
+            || key == "stream" {
             let v_r = c.string()
             let v = match v_r { .Ok(x) => x, .Err(m) => return .Err(m) }
             if key == "event" { e.event = v }
@@ -827,6 +1195,7 @@ pub fn decode_envelope(text: str) -> Result<Envelope, str> {
             else if key == "topic" { e.topic = v }
             else if key == "user" { e.from_user = v }
             else if key == "payload" { e.payload = v }
+            else if key == "stream" { e.stream_id = v }
             else { e.correlation_id = v }
         } else {
             return .Err("unknown envelope key: ${key}")
@@ -844,6 +1213,12 @@ pub fn decode_envelope(text: str) -> Result<Envelope, str> {
     if !valid_name(e.event) { return .Err("invalid envelope event") }
     if !e.room.is_empty() && !valid_name(e.room) { return .Err("invalid envelope room") }
     if !e.topic.is_empty() && !valid_topic(e.topic) { return .Err("invalid envelope topic") }
+    if e.payload.len() > 1048576 { return .Err("envelope payload exceeds 1048576 bytes") }
+    if e.correlation_id.len() > 128 { return .Err("envelope correlation_id exceeds 128 bytes") }
+    if e.stream_id.len() > 128 { return .Err("envelope stream_id exceeds 128 bytes") }
+    if !e.from_user.is_empty() && !rt_valid_user(e.from_user) {
+        return .Err("invalid envelope user")
+    }
     .Ok(e)
 }
 
@@ -867,6 +1242,79 @@ fn rt_normalize(cfg: Config) -> Config {
     if out.heartbeat_timeout_ms < out.heartbeat_interval_ms {
         out.heartbeat_timeout_ms = out.heartbeat_interval_ms
     }
+    if out.max_events == 0 { out.max_events = d.max_events }
+    if out.max_event_bytes == 0 { out.max_event_bytes = d.max_event_bytes }
+    if out.max_connections_per_user == 0 {
+        out.max_connections_per_user = d.max_connections_per_user
+    }
+    if out.max_rooms_per_connection == 0 {
+        out.max_rooms_per_connection = d.max_rooms_per_connection
+    }
+    if out.client_rate_per_sec == 0 {
+        out.client_rate_per_sec = d.client_rate_per_sec
+    }
+    if out.client_rate_burst == 0 { out.client_rate_burst = d.client_rate_burst }
+    if out.global_outbox_max_bytes == 0 {
+        out.global_outbox_max_bytes = d.global_outbox_max_bytes
+    }
+    if out.inflight_max_messages == 0 {
+        out.inflight_max_messages = d.inflight_max_messages
+    }
+    if out.replay_max_messages == 0 {
+        out.replay_max_messages = d.replay_max_messages
+    }
+    if out.replay_max_bytes == 0 { out.replay_max_bytes = d.replay_max_bytes }
+    if out.resume_grace_ms == 0 { out.resume_grace_ms = d.resume_grace_ms }
+    if out.max_resume_sessions == 0 {
+        out.max_resume_sessions = d.max_resume_sessions
+    }
+    if out.revoked_session_ttl_ms == 0 {
+        out.revoked_session_ttl_ms = d.revoked_session_ttl_ms
+    }
+    if out.max_revoked_sessions == 0 {
+        out.max_revoked_sessions = d.max_revoked_sessions
+    }
+    if out.connect_rate_per_sec == 0 {
+        out.connect_rate_per_sec = d.connect_rate_per_sec
+    }
+    if out.connect_rate_burst == 0 {
+        out.connect_rate_burst = d.connect_rate_burst
+    }
+    // Ceilings: a fat-fingered config must not silently become a
+    // memory-exhaustion switch. Values above a ceiling are clamped.
+    if out.max_payload_bytes > 1048576 { out.max_payload_bytes = 1048576 }
+    if out.outbox_max_messages > 65536 { out.outbox_max_messages = 65536 }
+    if out.outbox_max_bytes > 67108864 { out.outbox_max_bytes = 67108864 }
+    if out.max_subscriptions_per_connection > 4096 {
+        out.max_subscriptions_per_connection = 4096
+    }
+    if out.max_events > 1048576 { out.max_events = 1048576 }
+    if out.max_event_bytes > 67108864 { out.max_event_bytes = 67108864 }
+    if out.client_rate_burst > 1000000 { out.client_rate_burst = 1000000 }
+    if out.client_rate_per_sec > 1000000 { out.client_rate_per_sec = 1000000 }
+    if out.global_outbox_max_bytes > 1073741824 {
+        out.global_outbox_max_bytes = 1073741824
+    }
+    if out.inflight_max_messages > 65536 { out.inflight_max_messages = 65536 }
+    if out.replay_max_messages > 65536 { out.replay_max_messages = 65536 }
+    if out.replay_max_bytes > 67108864 { out.replay_max_bytes = 67108864 }
+    // Per-connection / per-user lists are scanned linearly by design;
+    // clamp their caps so that scan stays bounded.
+    if out.max_rooms_per_connection > 4096 {
+        out.max_rooms_per_connection = 4096
+    }
+    if out.max_connections_per_user > 100000 {
+        out.max_connections_per_user = 100000
+    }
+    if out.connect_rate_burst > 1000000 {
+        out.connect_rate_burst = 1000000
+    }
+    if out.connect_rate_per_sec > 1000000 {
+        out.connect_rate_per_sec = 1000000
+    }
+    if out.max_connections_per_tenant > 100000 {
+        out.max_connections_per_tenant = 100000
+    }
     out
 }
 
@@ -878,17 +1326,68 @@ pub fn Hub.with_config(cfg: Config) -> Hub {
     Hub {
         cfg: rt_normalize(cfg),
         conns: Vec.new<ConnState>(),
+        conn_pos: Map.new<u64, u64>(),
+        user_pos: Map.new<str, Vec<u64>>(),
+        session_pos: Map.new<str, Vec<u64>>(),
+        open_count_n: 0,
+        closed_count_n: 0,
+        forgotten_count: 0,
         room_list: Vec.new<RoomState>(),
+        room_pos: Map.new<str, u64>(),
+        room_count_n: 0,
+        gone_rooms: 0,
+        topic_nodes: [rt_topic_node()],
+        live_subs: 0,
+        trie_entries: 0,
         events: Vec.new<PresenceEvent>(),
-        revoked_sessions: Vec.new<str>(),
+        events_head: 0,
+        events_bytes: 0,
+        next_event_seq: 1,
+        revoked_sessions: Vec.new<RevokedSession>(),
+        revoked_head: 0,
+        revoked_pos: Map.new<str, u64>(),
+        revoked_min_expiry: std.u64.MAX,
+        resume_sessions: Vec.new<ResumeState>(),
+        resume_head: 0,
+        resume_live: 0,
+        resume_by_token: Map.new<str, u64>(),
+        resume_by_session: Map.new<str, u64>(),
+        resume_by_user: Map.new<str, Vec<u64>>(),
+        resume_by_room: Map.new<str, Vec<str>>(),
+        resume_topic_nodes: [rt_topic_node()],
+        resume_index_live: 0,
+        resume_index_entries: 0,
+        resume_min_disconnected: std.u64.MAX,
+        replay: Vec.new<ReplayEntry>(),
+        replay_head: 0,
+        replay_bytes: 0,
+        replay_floor_id: 0,
+        seen_messages: Vec.new<SeenMessage>(),
+        seen_head: 0,
+        seen_pos: Map.new<str, bool>(),
+        queued_bytes_total: 0,
+        last_now_ms: 0,
+        clock_regressions_total: 0,
+        rate_bypass: false,
+        tenant_open: Map.new<str, u64>(),
+        connect_buckets: Vec.new<ConnectBucket>(),
+        connect_buckets_head: 0,
+        connect_bucket_pos: Map.new<str, u64>(),
+        connect_rate_bypass: false,
         next_connection_id: 1,
         next_envelope_id: 1,
+        resume_counter: 0,
         sends: 0,
         queued_total: 0,
         dropped_total: 0,
         coalesced_total: 0,
         disconnected_total: 0,
         expired_total: 0,
+        events_dropped_total: 0,
+        rate_limited_total: 0,
+        acked_total: 0,
+        resumed_total: 0,
+        revoked_pruned_total: 0,
     }
 }
 
@@ -899,42 +1398,370 @@ pub fn Hub.config(h: Hub) -> Config {
 // ---------- internal lookup / mutation ----------
 
 priv fn Hub.conn_index(h: Hub, id: u64) -> i64 {
-    let i: u64 = 0
-    loop {
-        if i >= h.conns.len() { break }
-        if h.conns[i].id == id { return i.to_i64() }
-        i = i + 1
+    let idx = h.conn_pos.lookup(id)
+    match idx {
+        .Some(v) => v.to_i64(),
+        .None => -1,
     }
-    -1
 }
 
 priv fn Hub.room_index(h: Hub, name: str) -> i64 {
-    let i: u64 = 0
-    loop {
-        if i >= h.room_list.len() { break }
-        if h.room_list[i].name == name { return i.to_i64() }
-        i = i + 1
+    let idx = h.room_pos.lookup(name)
+    match idx {
+        .Some(v) => v.to_i64(),
+        .None => -1,
     }
-    -1
 }
 
+// Monotonic clock guard: every mutating operation presents its
+// `now_ms` here first. A timestamp behind the hub's high-water mark
+// is clamped to the mark (and counted) so a wall-clock step backwards
+// cannot backdate activity, accept an expired principal, extend a
+// resume grace window, or prune revocations early. Read-only queries
+// clamp against `last_now_ms()` without advancing it.
+priv fn Hub.guard_now(mut h: Hub, now_ms: u64) -> u64 {
+    if now_ms < h.last_now_ms {
+        h.clock_regressions_total = h.clock_regressions_total + 1
+        return h.last_now_ms
+    }
+    h.last_now_ms = now_ms
+    now_ms
+}
+
+// The hub's clock high-water mark: the largest `now_ms` any mutating
+// operation has presented.
+pub fn Hub.last_now_ms(h: Hub) -> u64 {
+    h.last_now_ms
+}
+
+// How many presented timestamps regressed behind the high-water mark
+// and were clamped. Non-zero means the caller's clock stepped
+// backwards (or two clocks are being mixed): switch to a monotonic
+// source.
+pub fn Hub.clock_regressions(h: Hub) -> u64 {
+    h.clock_regressions_total
+}
+
+fn rt_index_add(mut m: Map<str, Vec<u64>>, key: str, id: u64) {
+    let ids = m.lookup(key.clone()) ?? Vec.new<u64>()
+    ids.push(id)
+    m.insert(key.clone(), ids)
+}
+
+fn rt_index_remove(mut m: Map<str, Vec<u64>>, key: str, id: u64) {
+    let ids = m.lookup(key.clone())
+    match ids {
+        .Some(list) => {
+            let kept = rt_without_id(list, id)
+            if kept.is_empty() {
+                let _ = m.remove(key)
+            } else {
+                m.insert(key.clone(), kept)
+            }
+        },
+        .None => {},
+    }
+}
+
+// Rebuild the connection Vec without tombstones once they dominate;
+// each record pays for one rebuild, so forgetting is amortized O(1).
+priv fn Hub.compact_conns(mut h: Hub) {
+    if h.forgotten_count < 1024 { return }
+    if h.forgotten_count * 2 < h.conns.len() { return }
+    let kept = Vec.new<ConnState>()
+    let pos = Map.new<u64, u64>()
+    for c in h.conns {
+        if c.forgotten { continue }
+        pos.insert(c.id, kept.len())
+        kept.push(c.clone())
+    }
+    h.conns = kept
+    h.conn_pos = pos
+    h.forgotten_count = 0
+}
+
+// Forget the record at `idx`: drop every index entry and counter it
+// fed, tombstone it in place, and release its queues. Callers snapshot
+// resume state / strip rooms / emit events before this.
+// Open-connection count per tenant, for the fairness cap. Incremented
+// at connect, decremented when a connection stops being open
+// (cut_off or forget of an open record) — never twice for one record.
+priv fn Hub.tenant_open_add(mut h: Hub, tenant: str) {
+    let n = h.tenant_open.lookup(tenant.clone()) ?? 0
+    h.tenant_open.insert(tenant.clone(), n + 1)
+}
+
+priv fn Hub.tenant_open_sub(mut h: Hub, tenant: str) {
+    let n = h.tenant_open.lookup(tenant.clone()) ?? 0
+    if n <= 1 {
+        let _ = h.tenant_open.remove(tenant)
+    } else {
+        h.tenant_open.insert(tenant.clone(), n - 1)
+    }
+}
+
+priv fn Hub.forget_conn(mut h: Hub, idx: u64) {
+    let c = h.conns[idx].clone()
+    if c.forgotten { return }
+    let _ = h.conn_pos.remove(c.id)
+    rt_index_remove(mut h.user_pos, c.user, c.id)
+    rt_index_remove(mut h.session_pos, c.session_id, c.id)
+    h.live_subs = h.live_subs - c.subscriptions.len()
+    h.queued_bytes_total = h.queued_bytes_total
+        - c.outbox_bytes - c.inflight_bytes
+    if c.closed {
+        h.closed_count_n = h.closed_count_n - 1
+    } else {
+        h.open_count_n = h.open_count_n - 1
+        h.tenant_open_sub(c.tenant.clone())
+    }
+    c.forgotten = true
+    c.rooms = Vec.new<str>()
+    c.subscriptions = Vec.new<str>()
+    c.scopes = Vec.new<str>()
+    c.outbox = Vec.new<Envelope>()
+    c.outbox_bytes = 0
+    c.inflight = Vec.new<Envelope>()
+    c.inflight_bytes = 0
+    h.conns[idx] = c
+    h.forgotten_count = h.forgotten_count + 1
+    h.compact_conns()
+    h.topic_maybe_rebuild()
+}
+
+priv fn Hub.compact_rooms(mut h: Hub) {
+    if h.gone_rooms < 256 { return }
+    if h.gone_rooms * 2 < h.room_list.len() { return }
+    let kept = Vec.new<RoomState>()
+    let pos = Map.new<str, u64>()
+    for r in h.room_list {
+        if r.gone { continue }
+        pos.insert(r.name.clone(), kept.len())
+        kept.push(r.clone())
+    }
+    h.room_list = kept
+    h.room_pos = pos
+    h.gone_rooms = 0
+}
+
+priv fn Hub.forget_room(mut h: Hub, idx: u64) {
+    let r = h.room_list[idx].clone()
+    if r.gone { return }
+    let _ = h.room_pos.remove(r.name.clone())
+    r.gone = true
+    r.members = Vec.new<u64>()
+    r.member_pos = Map.new<u64, u64>()
+    r.member_count = 0
+    h.room_list[idx] = r
+    h.room_count_n = h.room_count_n - 1
+    h.gone_rooms = h.gone_rooms + 1
+    h.compact_rooms()
+}
+
+// Remove one member slot in O(1) via member_pos; the slot is zeroed
+// and the member Vec compacted once holes dominate.
+priv fn Hub.room_remove_member(mut h: Hub, ri: u64, id: u64) {
+    // In place: cloning RoomState would copy the whole member_pos
+    // map on every leave.
+    let slot = h.room_list[ri].member_pos.lookup(id)
+    match slot {
+        .Some(at) => {
+            h.room_list[ri].members[at] = 0
+            let _ = h.room_list[ri].member_pos.remove(id)
+            h.room_list[ri].member_count =
+                h.room_list[ri].member_count - 1
+            let holes = h.room_list[ri].members.len()
+                - h.room_list[ri].member_count
+            if holes > h.room_list[ri].member_count
+                && h.room_list[ri].members.len() > 64 {
+                let kept = Vec.new<u64>()
+                let pos = Map.new<u64, u64>()
+                for member in h.room_list[ri].members {
+                    if member == 0 { continue }
+                    pos.insert(member, kept.len())
+                    kept.push(member)
+                }
+                h.room_list[ri].members = kept
+                h.room_list[ri].member_pos = pos
+            }
+        },
+        .None => {},
+    }
+}
+
+// Insert one subscription pattern into a topic trie.
+fn rt_trie_add(mut nodes: Vec<TopicNode>, id: u64, pattern: str) {
+    let parts = pattern.split(".")
+    let at: u64 = 0
+    let i: u64 = 0
+    // In place throughout: cloning a node copies its children map,
+    // which at the root is one entry per top-level topic segment.
+    loop {
+        if i >= parts.len() {
+            nodes[at].exact.push(TopicEntry {
+                id: id,
+                pattern: pattern.clone(),
+            })
+            return
+        }
+        let seg = parts[i]
+        if seg == "#" {
+            nodes[at].hash.push(TopicEntry {
+                id: id,
+                pattern: pattern.clone(),
+            })
+            return
+        }
+        let child: u64 = 0
+        if seg == "*" {
+            child = nodes[at].star
+            if child == 0 {
+                child = nodes.len()
+                nodes.push(rt_topic_node())
+                nodes[at].star = child
+            }
+        } else {
+            child = nodes[at].children.lookup(seg.clone()) ?? 0
+            if child == 0 {
+                child = nodes.len()
+                nodes.push(rt_topic_node())
+                nodes[at].children.insert(seg.clone(), child)
+            }
+        }
+        at = child
+        i = i + 1
+    }
+}
+
+// Collect trie entries matching a topic: walk exact and `*` branches,
+// taking `#` entries at every node reached and exact entries at the
+// terminal depth. Cost is topic depth x branching plus matches.
+fn rt_trie_collect(nodes: Vec<TopicNode>, topic: str) -> Vec<TopicEntry> {
+    let out = Vec.new<TopicEntry>()
+    let parts = topic.split(".")
+    let stack: Vec<(u64, u64)> = [(0, 0)]
+    loop {
+        if stack.is_empty() { break }
+        let top = stack[stack.len() - 1]
+        let _ = stack.pop() ?? (0, 0)
+        let node = nodes[top.0]
+        for entry in node.hash {
+            out.push(entry.clone())
+        }
+        if top.1 >= parts.len() {
+            for entry in node.exact {
+                out.push(entry.clone())
+            }
+            continue
+        }
+        let seg = parts[top.1]
+        let exact_child = node.children.lookup(seg.clone()) ?? 0
+        if exact_child > 0 {
+            stack.push((exact_child, top.1 + 1))
+        }
+        if node.star > 0 {
+            stack.push((node.star, top.1 + 1))
+        }
+    }
+    out
+}
+
+// Rebuild the subscription trie from live connections once stale
+// entries (unsubscribe/disconnect churn) outnumber live ones.
+priv fn Hub.topic_maybe_rebuild(mut h: Hub) {
+    if h.trie_entries <= h.live_subs * 2 + 1024 { return }
+    let nodes: Vec<TopicNode> = [rt_topic_node()]
+    let live: u64 = 0
+    for c in h.conns {
+        if c.forgotten || c.closed { continue }
+        for pattern in c.subscriptions {
+            rt_trie_add(mut nodes, c.id, pattern)
+            live = live + 1
+        }
+    }
+    h.topic_nodes = nodes
+    h.live_subs = live
+    h.trie_entries = live
+}
+
+// Approximate in-memory size of one presence event, for the byte cap.
+fn rt_event_bytes(e: PresenceEvent) -> u64 {
+    64 + e.kind.len() + e.user.len() + e.room.len() + e.status.len()
+}
+
+// Disconnect reasons and similar free text land in event status and
+// from there in caller logs / SSE streams: strip control characters
+// and cap the length so they cannot inject log or protocol lines.
+fn rt_sanitize_text(text: str) -> str {
+    let buf = std.bytes.Bytes.new()
+    let i: u64 = 0
+    loop {
+        if i >= text.len() || buf.len() >= 128 { break }
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            buf.push_byte(32)
+        } else {
+            buf.push_byte(b)
+        }
+        i = i + 1
+    }
+    buf.to_str() ?? "disconnected"
+}
+
+// Append a presence event under the count+byte caps. Overflow drops
+// the oldest events (counted in events_dropped_total); the seq gap
+// tells the caller to re-snapshot presence rather than trust deltas.
 priv fn Hub.emit(mut h: Hub, kind: str, conn_id: u64, user: str, room: str, status: str, now_ms: u64) {
+    let clean_status = rt_sanitize_text(status)
+    let size = 64 + kind.len() + user.len() + room.len() + clean_status.len()
+    if size > h.cfg.max_event_bytes {
+        h.events_dropped_total = h.events_dropped_total + 1
+        h.next_event_seq = h.next_event_seq + 1
+        return
+    }
+    loop {
+        if h.events.len() - h.events_head < h.cfg.max_events
+            && h.events_bytes + size <= h.cfg.max_event_bytes {
+            break
+        }
+        if h.events_head >= h.events.len() { break }
+        // Drop-oldest advances a head offset; slicing per dropped
+        // event would make a full queue O(cap) per emit.
+        let old = h.events[h.events_head]
+        h.events_bytes = h.events_bytes - rt_event_bytes(old)
+        h.events_head = h.events_head + 1
+        h.events_dropped_total = h.events_dropped_total + 1
+    }
+    if h.events_head >= 1024 && h.events_head * 2 >= h.events.len() {
+        h.events = h.events.slice(h.events_head, h.events.len())
+        h.events_head = 0
+    }
     h.events.push(PresenceEvent {
         kind: kind.clone(),
         connection_id: conn_id,
         user: user.clone(),
         room: room.clone(),
-        status: status.clone(),
+        status: clean_status,
         ts_ms: now_ms,
+        seq: h.next_event_seq,
     })
+    h.next_event_seq = h.next_event_seq + 1
+    h.events_bytes = h.events_bytes + size
 }
 
 priv fn Hub.open_count(h: Hub) -> u64 {
-    let n: u64 = 0
-    for c in h.conns {
-        if !c.closed { n = n + 1 }
-    }
-    n
+    h.open_count_n
+}
+
+// Garbage-collect an auto-created room whose last member left.
+// Explicitly created (persistent) rooms survive while empty.
+priv fn Hub.gc_room(mut h: Hub, name: str, now_ms: u64) {
+    let ri = h.room_index(name)
+    if ri < 0 { return }
+    let r = h.room_list[ri.to_u64()]
+    if r.persistent || r.member_count > 0 { return }
+    h.forget_room(ri.to_u64())
+    h.emit("room_closed", 0, "", name, "gc", now_ms)
 }
 
 // Remove a connection from every room it is in, emitting room_left.
@@ -946,32 +1773,239 @@ priv fn Hub.strip_rooms(mut h: Hub, id: u64, now_ms: u64) {
     for room in rooms {
         let ri = h.room_index(room)
         if ri >= 0 {
-            let r = h.room_list[ri.to_u64()].clone()
-            r.members = rt_without_id(r.members, id)
-            h.room_list[ri.to_u64()] = r
+            h.room_remove_member(ri.to_u64(), id)
         }
         h.emit("room_left", id, user, room, "", now_ms)
     }
     let c = h.conns[idx.to_u64()].clone()
     c.rooms = Vec.new<str>()
     h.conns[idx.to_u64()] = c
+    for room in rooms {
+        h.gc_room(room, now_ms)
+    }
+}
+
+// Token bucket for client-originated operations. One token per
+// operation; refill is client_rate_per_sec, capacity client_rate_burst.
+// A backwards clock refills nothing. Refusals are counted.
+priv fn Hub.rate_consume(mut h: Hub, idx: u64, now_ms: u64) -> Result<bool, str> {
+    h.rate_consume_cost(idx, now_ms, 1)
+}
+
+// Fan-out operations cost more than one token: one token per 128
+// targets on top of the base token, capped at the burst capacity so
+// a full bucket can always afford one maximal fan-out. Without this
+// a single client could broadcast to every connection 60x/second
+// for the price of 60 DMs.
+priv fn Hub.rate_consume_fanout(mut h: Hub, idx: u64, now_ms: u64, targets: u64) -> Result<bool, str> {
+    let cost = 1 + targets / 128
+    let capped = if cost > h.cfg.client_rate_burst {
+        h.cfg.client_rate_burst
+    } else {
+        cost
+    }
+    h.rate_consume_cost(idx, now_ms, capped)
+}
+
+priv fn Hub.rate_consume_cost(mut h: Hub, idx: u64, now_ms: u64, cost: u64) -> Result<bool, str> {
+    if h.rate_bypass { return .Ok(true) }
+    let c = h.conns[idx].clone()
+    let capacity = h.cfg.client_rate_burst * 1000
+    let tokens = c.rate_tokens_milli
+    if now_ms > c.rate_last_ms {
+        // milli-tokens per millisecond == tokens per second.
+        let refill = (now_ms - c.rate_last_ms) * h.cfg.client_rate_per_sec
+        tokens = tokens + refill
+        if tokens > capacity { tokens = capacity }
+        c.rate_last_ms = now_ms
+    }
+    if tokens < cost * 1000 {
+        c.rate_tokens_milli = tokens
+        h.conns[idx] = c
+        h.rate_limited_total = h.rate_limited_total + 1
+        return .Err("rate limit exceeded")
+    }
+    c.rate_tokens_milli = tokens - cost * 1000
+    h.conns[idx] = c
+    .Ok(true)
+}
+
+// Ack/drain abuse bucket (separate from the client-operation
+// bucket, same configured rate). Successful ack/drain/take work is
+// self-limiting — it can only retire envelopes that were actually
+// queued, so it is not charged and legitimate transport throughput
+// is never throttled. What is charged is the unbounded work: forged
+// or duplicate acks (each scans the inflight window), empty
+// drain/take polls, and nack/requeue cycles (the same envelope can
+// bounce forever). Callers first ask ack_rate_available (refused
+// work is not even scanned), then ack_rate_charge on a no-op or a
+// nack/requeue.
+priv fn Hub.ack_rate_refill(mut h: Hub, idx: u64, now_ms: u64) -> u64 {
+    let capacity = h.cfg.client_rate_burst * 1000
+    let tokens = h.conns[idx].ack_rate_tokens_milli
+    if now_ms > h.conns[idx].ack_rate_last_ms {
+        let refill = (now_ms - h.conns[idx].ack_rate_last_ms)
+            * h.cfg.client_rate_per_sec
+        tokens = tokens + refill
+        if tokens > capacity { tokens = capacity }
+        h.conns[idx].ack_rate_last_ms = now_ms
+        h.conns[idx].ack_rate_tokens_milli = tokens
+    }
+    tokens
+}
+
+priv fn Hub.ack_rate_available(mut h: Hub, idx: u64, now_ms: u64) -> bool {
+    if h.ack_rate_refill(idx, now_ms) < 1000 {
+        h.rate_limited_total = h.rate_limited_total + 1
+        return false
+    }
+    true
+}
+
+priv fn Hub.ack_rate_charge(mut h: Hub, idx: u64, now_ms: u64) {
+    let tokens = h.ack_rate_refill(idx, now_ms)
+    if tokens >= 1000 {
+        h.conns[idx].ack_rate_tokens_milli = tokens - 1000
+    }
+}
+
+// Connect-churn bucket for one (tenant, user): one token per fresh
+// connect, retained across disconnect. The store is capped at
+// max(1024, max_connections) entries (16384 when connections are
+// unlimited, ceiling 65536); past the cap the oldest buckets are
+// evicted, which only resets that principal's allowance — memory
+// stays bounded under distinct-principal churn.
+priv fn Hub.connect_rate_consume(mut h: Hub, p: Principal, now_ms: u64) -> Result<bool, str> {
+    if h.connect_rate_bypass { return .Ok(true) }
+    let key = "${p.tenant.len()}:${p.tenant}:${p.user}"
+    let capacity = h.cfg.connect_rate_burst * 1000
+    let found = h.connect_bucket_pos.lookup(key.clone())
+    let at: u64 = 0
+    match found {
+        .Some(v) => { at = v },
+        .None => {
+            at = h.connect_buckets.len()
+            h.connect_buckets.push(ConnectBucket {
+                key: key.clone(),
+                tokens_milli: capacity,
+                last_ms: now_ms,
+            })
+            h.connect_bucket_pos.insert(key.clone(), at)
+            let cap = h.cfg.max_connections
+            if cap == 0 { cap = 16384 }
+            if cap < 1024 { cap = 1024 }
+            if cap > 65536 { cap = 65536 }
+            loop {
+                if h.connect_buckets.len() - h.connect_buckets_head
+                    <= cap {
+                    break
+                }
+                if h.connect_buckets_head >= h.connect_buckets.len() {
+                    break
+                }
+                let old = h.connect_buckets[h.connect_buckets_head]
+                let slot = h.connect_bucket_pos.lookup(
+                    old.key.clone(),
+                )
+                if slot is .Some(v) && v == h.connect_buckets_head {
+                    let _ = h.connect_bucket_pos.remove(old.key.clone())
+                }
+                h.connect_buckets_head = h.connect_buckets_head + 1
+            }
+            if h.connect_buckets_head >= 1024
+                && h.connect_buckets_head * 2
+                    >= h.connect_buckets.len() {
+                let kept = Vec.new<ConnectBucket>()
+                let pos = Map.new<str, u64>()
+                let i = h.connect_buckets_head
+                loop {
+                    if i >= h.connect_buckets.len() { break }
+                    pos.insert(
+                        h.connect_buckets[i].key.clone(), kept.len(),
+                    )
+                    kept.push(h.connect_buckets[i].clone())
+                    i = i + 1
+                }
+                h.connect_buckets = kept
+                h.connect_bucket_pos = pos
+                h.connect_buckets_head = 0
+                at = h.connect_bucket_pos.lookup(key.clone()) ?? 0
+            }
+        },
+    }
+    let tokens = h.connect_buckets[at].tokens_milli
+    if now_ms > h.connect_buckets[at].last_ms {
+        let refill = (now_ms - h.connect_buckets[at].last_ms)
+            * h.cfg.connect_rate_per_sec
+        tokens = tokens + refill
+        if tokens > capacity { tokens = capacity }
+        h.connect_buckets[at].last_ms = now_ms
+    }
+    if tokens < 1000 {
+        h.connect_buckets[at].tokens_milli = tokens
+        h.rate_limited_total = h.rate_limited_total + 1
+        return .Err("connect rate limit exceeded")
+    }
+    h.connect_buckets[at].tokens_milli = tokens - 1000
+    .Ok(true)
+}
+
+// Refresh activity clocks without consuming rate budget (internal
+// paths after an already-rate-limited client operation).
+priv fn Hub.refresh(mut h: Hub, id: u64, now_ms: u64) {
+    let idx = h.conn_index(id)
+    if idx < 0 { return }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return }
+    // Activity clocks never move backwards, guard or no guard.
+    if now_ms > c.last_seen_ms { c.last_seen_ms = now_ms }
+    if now_ms > c.last_ping_ms { c.last_ping_ms = now_ms }
+    h.conns[idx.to_u64()] = c
 }
 
 // ---------- connections & presence ----------
 
 // Open a connection for a verified principal. Refuses an invalid or
-// expired principal, a revoked session, and connections past
-// max_connections. There is deliberately no connect-by-user-string:
-// identity comes from the caller's auth layer, not the client.
+// expired principal, a revoked session, connections past
+// max_connections / per-user / per-tenant caps, principals whose
+// scopes are not tenant-bound when the hub requires it, and fresh
+// connects past the per-(tenant,user) connect-churn rate. There is
+// deliberately no connect-by-user-string: identity comes from the
+// caller's auth layer, not the client.
 pub fn Hub.connect(mut h: Hub, p: Principal, now_ms: u64) -> Result<u64, str> {
+    let now_ms = h.guard_now(now_ms)
     let v = rt_validate_principal(p, now_ms)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    if h.cfg.require_tenant_scoped_principals
+        && !principal_tenant_scopes_bound(p) {
+        return .Err(
+            "principal scopes are not bound to tenant: ${p.tenant}",
+        )
+    }
+    let _ = h.prune_revoked_sessions(now_ms)
     if h.is_revoked(p.session_id) {
         return .Err("session revoked")
     }
-    if h.cfg.max_connections > 0 && h.open_count() >= h.cfg.max_connections {
+    // Closed slow-consumer records count against the limit until the
+    // caller disconnects them or sweep prunes them: cut_off churn
+    // cannot accumulate records past max_connections.
+    if h.cfg.max_connections > 0
+        && h.open_count_n + h.closed_count_n >= h.cfg.max_connections {
         return .Err("connection limit reached")
     }
+    if h.user_connections(p.user).len() >= h.cfg.max_connections_per_user {
+        return .Err("per-user connection limit reached")
+    }
+    if h.cfg.max_connections_per_tenant > 0 {
+        let tenant_n = h.tenant_open.lookup(p.tenant.clone()) ?? 0
+        if tenant_n >= h.cfg.max_connections_per_tenant {
+            return .Err("per-tenant connection limit reached")
+        }
+    }
+    // Churn bound last, so a connect refused by a cap above does not
+    // also burn the principal's connect allowance.
+    let churn = h.connect_rate_consume(p, now_ms)
+    match churn { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let id = h.next_connection_id
     h.next_connection_id = id + 1
     h.conns.push(ConnState {
@@ -989,15 +2023,69 @@ pub fn Hub.connect(mut h: Hub, p: Principal, now_ms: u64) -> Result<u64, str> {
         subscriptions: Vec.new<str>(),
         outbox: Vec.new<Envelope>(),
         outbox_bytes: 0,
+        inflight: Vec.new<Envelope>(),
+        inflight_bytes: 0,
         closed: false,
         close_reason: "",
+        closed_at_ms: 0,
+        rate_tokens_milli: h.cfg.client_rate_burst * 1000,
+        rate_last_ms: now_ms,
+        ack_rate_tokens_milli: h.cfg.client_rate_burst * 1000,
+        ack_rate_last_ms: now_ms,
+        resume_token_hash: "",
+        forgotten: false,
     })
+    h.conn_pos.insert(id, h.conns.len() - 1)
+    rt_index_add(mut h.user_pos, p.user.clone(), id)
+    rt_index_add(mut h.session_pos, p.session_id.clone(), id)
+    h.open_count_n = h.open_count_n + 1
+    h.tenant_open_add(p.tenant.clone())
     h.emit("connected", id, p.user, "", "online", now_ms)
     .Ok(id)
 }
 
 pub fn Hub.is_revoked(h: Hub, session_id: str) -> bool {
-    rt_contains_str(h.revoked_sessions, session_id)
+    h.revoked_pos.contains(session_id)
+}
+
+pub fn Hub.revoked_count(h: Hub) -> u64 {
+    h.revoked_sessions.len() - h.revoked_head
+}
+
+// Drop revoked-session entries whose TTL has passed at `now_ms`.
+// Returns how many were pruned. The TTL must exceed the longest
+// credential lifetime: after pruning, that session id could connect
+// again if a still-valid credential somehow carried it.
+pub fn Hub.prune_revoked_sessions(mut h: Hub, now_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    // Nothing can be due before the earliest expiry: connect calls
+    // this every time and must not scan the whole revocation store.
+    if now_ms < h.revoked_min_expiry { return 0 }
+    let out = Vec.new<RevokedSession>()
+    let pruned: u64 = 0
+    let min_expiry = std.u64.MAX
+    let i = h.revoked_head
+    loop {
+        if i >= h.revoked_sessions.len() { break }
+        let r = h.revoked_sessions[i]
+        if now_ms >= r.expires_at_ms {
+            pruned = pruned + 1
+            let _ = h.revoked_pos.remove(r.session_id.clone())
+        } else {
+            if r.expires_at_ms < min_expiry {
+                min_expiry = r.expires_at_ms
+            }
+            out.push(r.clone())
+        }
+        i = i + 1
+    }
+    h.revoked_sessions = out
+    h.revoked_head = 0
+    h.revoked_min_expiry = min_expiry
+    if pruned > 0 {
+        h.revoked_pruned_total = h.revoked_pruned_total + pruned
+    }
+    pruned
 }
 
 // Revoke a session (token/session id): every live connection using it
@@ -1006,13 +2094,55 @@ pub fn Hub.is_revoked(h: Hub, session_id: str) -> bool {
 // cut. Call this from the auth layer on logout, password change, or
 // token compromise; a fresh login mints a new session id.
 pub fn Hub.revoke_session(mut h: Hub, session_id: str, now_ms: u64) -> u64 {
+    h.revoke_session_until(
+        session_id, now_ms, now_ms + h.cfg.revoked_session_ttl_ms,
+    )
+}
+
+// Revoke until an explicit instant (typically the credential's own
+// expiry, after which the entry is prunable). The store is capped at
+// max_revoked_sessions; beyond it the oldest entries are evicted
+// first and counted in revoked_pruned_total — size the cap so this
+// never happens for live credentials.
+pub fn Hub.revoke_session_until(mut h: Hub, session_id: str, now_ms: u64, expires_at_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    let _ = h.prune_revoked_sessions(now_ms)
     if !h.is_revoked(session_id) {
-        h.revoked_sessions.push(session_id.clone())
+        h.revoked_sessions.push(RevokedSession {
+            session_id: session_id.clone(),
+            expires_at_ms: expires_at_ms,
+        })
+        h.revoked_pos.insert(session_id.clone(), expires_at_ms)
+        if expires_at_ms < h.revoked_min_expiry {
+            h.revoked_min_expiry = expires_at_ms
+        }
+        loop {
+            if h.revoked_count() <= h.cfg.max_revoked_sessions {
+                break
+            }
+            // Evict oldest via the head offset, not a full slice.
+            let old = h.revoked_sessions[h.revoked_head]
+            h.revoked_head = h.revoked_head + 1
+            let _ = h.revoked_pos.remove(old.session_id.clone())
+            h.revoked_pruned_total = h.revoked_pruned_total + 1
+        }
+        if h.revoked_head >= 1024
+            && h.revoked_head * 2 >= h.revoked_sessions.len() {
+            h.revoked_sessions = h.revoked_sessions.slice(
+                h.revoked_head, h.revoked_sessions.len(),
+            )
+            h.revoked_head = 0
+        }
     }
-    let targets = Vec.new<u64>()
-    for c in h.conns {
-        if c.session_id == session_id { targets.push(c.id) }
+    // A revoked session must not resume either.
+    let slot = h.resume_by_session.lookup(session_id.clone())
+    match slot {
+        .Some(at) => h.resume_forget(at),
+        .None => {},
     }
+    h.resume_compact()
+    let targets = h.session_pos.lookup(session_id.clone())
+        ?? Vec.new<u64>()
     let cut: u64 = 0
     for id in targets {
         if h.disconnect(id, now_ms, "revoked") { cut = cut + 1 }
@@ -1023,11 +2153,20 @@ pub fn Hub.revoke_session(mut h: Hub, session_id: str, now_ms: u64) -> u64 {
 // Disconnect every connection of a user (all devices) without
 // revoking their sessions. Returns how many were cut.
 pub fn Hub.disconnect_user(mut h: Hub, user: str, now_ms: u64, reason: str) -> u64 {
+    let now_ms = h.guard_now(now_ms)
     let targets = h.user_connections(user)
     let cut: u64 = 0
     for id in targets {
         if h.disconnect(id, now_ms, reason) { cut = cut + 1 }
     }
+    // Cutting every device (e.g. logout) must not be undone by a
+    // resume token issued earlier. (Disconnecting above may have
+    // snapshotted fresh resume state; forget it too.)
+    let slots = h.resume_by_user.lookup(user.clone()) ?? Vec.new<u64>()
+    for at in slots {
+        h.resume_forget(at)
+    }
+    h.resume_compact()
     cut
 }
 
@@ -1052,19 +2191,462 @@ priv fn Hub.live_conn(h: Hub, id: u64, now_ms: u64) -> Result<u64, str> {
 // room_left + disconnected; a hub-closed slow consumer is simply
 // forgotten. False when the id is unknown.
 pub fn Hub.disconnect(mut h: Hub, id: u64, now_ms: u64, reason: str) -> bool {
+    let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return false }
     let c = h.conns[idx.to_u64()].clone()
     if !c.closed {
+        h.snapshot_resume(c, now_ms)
         h.strip_rooms(id, now_ms)
         h.emit("disconnected", id, c.user, "", reason, now_ms)
     }
-    let out = Vec.new<ConnState>()
-    for x in h.conns {
-        if x.id != id { out.push(x.clone()) }
-    }
-    h.conns = out
+    // A hub-closed slow consumer already snapshotted at cut-off time
+    // with its rooms/subscriptions intact; snapshotting again here
+    // would replace that with the cleared record.
+    // Re-resolve: strip_rooms compaction cannot move records, but
+    // snapshot_resume may rebuild resume indexes only. The slot is
+    // still idx; forget_conn tombstones it in O(1).
+    h.forget_conn(idx.to_u64())
     true
+}
+
+// ---------- reconnect / resume ----------
+
+fn rt_sha256_hex(text: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(text).view_of())
+    let bytes = Vec.new<u8>()
+    for b in digest { bytes.push(b) }
+    std.enc.hex_str(bytes)
+}
+
+// Issue (or rotate) the resume token for a live connection. The
+// caller supplies at least 16 bytes of CSPRNG entropy — the hub is
+// deterministic and has no clock or RNG of its own, so token
+// unguessability is exactly the entropy's. Only the token's SHA-256
+// digest is kept. Issuing a new token invalidates the previous one;
+// give the token to the client over the authenticated transport and
+// have it present the token (plus its last seen envelope id) on
+// reconnect. Without an issued token, disconnect is final.
+pub fn Hub.issue_resume_token(mut h: Hub, id: u64, entropy: str, now_ms: u64) -> Result<str, str> {
+    let now_ms = h.guard_now(now_ms)
+    if entropy.len() < 16 {
+        return .Err("resume entropy must be at least 16 bytes")
+    }
+    let live = h.live_conn(id, now_ms)
+    let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    h.resume_counter = h.resume_counter + 1
+    let token = rt_sha256_hex(
+        "bloodstack-resume:${h.resume_counter}:${h.conns[idx].session_id}:${entropy}",
+    )
+    let c = h.conns[idx].clone()
+    c.resume_token_hash = rt_sha256_hex(token)
+    h.conns[idx] = c
+    .Ok(token)
+}
+
+// Forget one resume snapshot slot: drop its token/session/user index
+// entries and tombstone it. Room/topic index entries go stale and are
+// filtered at collect time; resume_compact rebuilds them once stale
+// entries dominate, so disconnect churn stays amortized O(1).
+priv fn Hub.resume_forget(mut h: Hub, at: u64) {
+    if at >= h.resume_sessions.len() { return }
+    let snap = h.resume_sessions[at].clone()
+    if snap.gone { return }
+    let _ = h.resume_by_token.remove(snap.token_hash.clone())
+    let _ = h.resume_by_session.remove(snap.session_id.clone())
+    rt_index_remove(mut h.resume_by_user, snap.user, at)
+    h.resume_index_live = h.resume_index_live
+        - snap.rooms.len() - snap.subscriptions.len()
+    snap.gone = true
+    snap.rooms = Vec.new<str>()
+    snap.subscriptions = Vec.new<str>()
+    snap.undelivered = Vec.new<Envelope>()
+    h.resume_sessions[at] = snap
+    h.resume_live = h.resume_live - 1
+    // No compaction here: callers iterate slot indices. Batch callers
+    // run resume_compact() once at the end.
+}
+
+priv fn Hub.resume_compact(mut h: Hub) {
+    let gone = h.resume_sessions.len() - h.resume_live
+    let stale_index = h.resume_index_entries > h.resume_index_live * 2 + 1024
+    if gone < 1024 && !stale_index { return }
+    if gone * 2 < h.resume_sessions.len() && !stale_index { return }
+    let kept = Vec.new<ResumeState>()
+    let by_token = Map.new<str, u64>()
+    let by_session = Map.new<str, u64>()
+    let by_user = Map.new<str, Vec<u64>>()
+    let by_room = Map.new<str, Vec<str>>()
+    let nodes: Vec<TopicNode> = [rt_topic_node()]
+    let entries: u64 = 0
+    for snap in h.resume_sessions {
+        if snap.gone { continue }
+        let at = kept.len()
+        by_token.insert(snap.token_hash.clone(), at)
+        by_session.insert(snap.session_id.clone(), at)
+        rt_index_add(mut by_user, snap.user.clone(), at)
+        for room in snap.rooms {
+            let users = by_room.lookup(room.clone()) ?? Vec.new<str>()
+            users.push(snap.user.clone())
+            by_room.insert(room.clone(), users)
+            entries = entries + 1
+        }
+        for pattern in snap.subscriptions {
+            rt_trie_add(mut nodes, at + 1, pattern)
+            entries = entries + 1
+        }
+        kept.push(snap.clone())
+    }
+    h.resume_sessions = kept
+    h.resume_head = 0
+    h.resume_by_token = by_token
+    h.resume_by_session = by_session
+    h.resume_by_user = by_user
+    h.resume_by_room = by_room
+    h.resume_topic_nodes = nodes
+    h.resume_index_entries = entries
+    h.resume_index_live = entries
+}
+
+// Save a resumable snapshot when a token-bearing connection ends.
+// Revoked sessions never snapshot. Undelivered envelopes (inflight
+// first, then queued) are kept under the replay caps, oldest dropped
+// first and remembered as truncation (-> resync on resume).
+priv fn Hub.snapshot_resume(mut h: Hub, c: ConnState, now_ms: u64) {
+    if c.resume_token_hash.is_empty() { return }
+    if h.is_revoked(c.session_id) { return }
+    let undelivered = Vec.new<Envelope>()
+    for e in c.inflight { undelivered.push(e.clone()) }
+    for e in c.outbox { undelivered.push(e.clone()) }
+    let truncated = false
+    let bytes: u64 = 0
+    for e in undelivered { bytes = bytes + envelope_size(e) }
+    loop {
+        if undelivered.len() <= h.cfg.replay_max_messages
+            && bytes <= h.cfg.replay_max_bytes {
+            break
+        }
+        if undelivered.is_empty() { break }
+        bytes = bytes - envelope_size(undelivered[0])
+        undelivered = undelivered.slice(1, undelivered.len())
+        truncated = true
+    }
+    // One snapshot per session: a newer disconnect replaces the old.
+    let prior = h.resume_by_session.lookup(c.session_id)
+    match prior {
+        .Some(at) => h.resume_forget(at),
+        .None => {},
+    }
+    let at = h.resume_sessions.len()
+    h.resume_sessions.push(ResumeState {
+        user: c.user.clone(),
+        tenant: c.tenant.clone(),
+        session_id: c.session_id.clone(),
+        token_hash: c.resume_token_hash.clone(),
+        rooms: c.rooms.clone(),
+        subscriptions: c.subscriptions.clone(),
+        status: c.status,
+        last_seen_ms: c.last_seen_ms,
+        disconnected_at_ms: now_ms,
+        undelivered: undelivered,
+        truncated: truncated,
+        gone: false,
+    })
+    h.resume_live = h.resume_live + 1
+    h.resume_by_token.insert(c.resume_token_hash.clone(), at)
+    h.resume_by_session.insert(c.session_id.clone(), at)
+    rt_index_add(mut h.resume_by_user, c.user.clone(), at)
+    for room in c.rooms {
+        let users = h.resume_by_room.lookup(room.clone())
+            ?? Vec.new<str>()
+        users.push(c.user.clone())
+        h.resume_by_room.insert(room.clone(), users)
+        h.resume_index_entries = h.resume_index_entries + 1
+        h.resume_index_live = h.resume_index_live + 1
+    }
+    for pattern in c.subscriptions {
+        rt_trie_add(mut h.resume_topic_nodes, at + 1, pattern)
+        h.resume_index_entries = h.resume_index_entries + 1
+        h.resume_index_live = h.resume_index_live + 1
+    }
+    if now_ms < h.resume_min_disconnected {
+        h.resume_min_disconnected = now_ms
+    }
+    // Cap: evict oldest live snapshots via the head cursor.
+    loop {
+        if h.resume_live <= h.cfg.max_resume_sessions { break }
+        loop {
+            if h.resume_head >= h.resume_sessions.len() { break }
+            if !h.resume_sessions[h.resume_head].gone { break }
+            h.resume_head = h.resume_head + 1
+        }
+        if h.resume_head >= h.resume_sessions.len() { break }
+        let victim = h.resume_head
+        h.resume_head = h.resume_head + 1
+        h.resume_forget(victim)
+    }
+    h.resume_compact()
+}
+
+// Drop resume snapshots past the grace window. Returns the count.
+pub fn Hub.prune_resume_sessions(mut h: Hub, now_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    // Early-out until the oldest snapshot can be past grace, so
+    // resume() does not scan every snapshot on every reconnect.
+    if rt_elapsed(now_ms, h.resume_min_disconnected)
+        <= h.cfg.resume_grace_ms {
+        return 0
+    }
+    let pruned: u64 = 0
+    let min_disconnected = std.u64.MAX
+    let i: u64 = 0
+    loop {
+        if i >= h.resume_sessions.len() { break }
+        let snap = h.resume_sessions[i]
+        if !snap.gone {
+            if rt_elapsed(now_ms, snap.disconnected_at_ms)
+                > h.cfg.resume_grace_ms {
+                h.resume_forget(i)
+                pruned = pruned + 1
+            } else if snap.disconnected_at_ms < min_disconnected {
+                min_disconnected = snap.disconnected_at_ms
+            }
+        }
+        i = i + 1
+    }
+    h.resume_min_disconnected = min_disconnected
+    h.resume_compact()
+    pruned
+}
+
+pub fn Hub.resume_pending(h: Hub, user: str) -> bool {
+    let slots = h.resume_by_user.lookup(user.clone()) ?? Vec.new<u64>()
+    for at in slots {
+        let snap = h.resume_sessions[at]
+        if snap.gone { continue }
+        if rt_elapsed(h.last_now_ms, snap.disconnected_at_ms)
+            <= h.cfg.resume_grace_ms {
+            return true
+        }
+    }
+    false
+}
+
+pub fn Hub.resume_session_count(h: Hub) -> u64 {
+    h.resume_live
+}
+
+// Resume a disconnected session on a fresh connection. The principal
+// must be the same user+session the token was issued to, unexpired
+// and unrevoked; the token is single-use and rotated (the result
+// carries the next one, minted from `entropy`). Rooms and
+// subscriptions are restored only where the new principal's scopes
+// still authorize them. Missed envelopes — undelivered ones plus
+// replay-log entries targeted at this user after `last_seen_id` —
+// are deduplicated by id, ordered, and placed in the new
+// connection's outbox (write them first via take_for_delivery/ack).
+// When the gap exceeded the replay buffer, resync_required is set
+// and the replay must not be trusted as complete.
+fn rt_replay_authorized(scopes: Vec<str>, e: Envelope) -> bool {
+    if !e.room.is_empty() && !rt_scopes_allow(scopes, "join", e.room) {
+        return false
+    }
+    if !e.topic.is_empty()
+        && !rt_scopes_allow(scopes, "subscribe", e.topic) {
+        return false
+    }
+    true
+}
+
+pub fn Hub.resume(mut h: Hub, p: Principal, token: str, last_seen_id: u64, entropy: str, now_ms: u64) -> Result<ResumeResult, str> {
+    let now_ms = h.guard_now(now_ms)
+    // Entropy is minted by the caller, never presented by the client,
+    // so refusing short entropy before touching the token leaks
+    // nothing and does not burn a legitimate token on a caller bug.
+    if entropy.len() < 16 {
+        return .Err("resume entropy must be at least 16 bytes")
+    }
+    // Oracle resistance: every failure that a token/principal
+    // presentation can trigger — missing, unknown, expired-grace,
+    // reused, wrong user/session/tenant, invalid/expired principal,
+    // revoked session, unbound tenant scopes — returns the one
+    // uniform error below, and a token that matches a live snapshot
+    // is consumed on first presentation whatever the outcome. A
+    // presenter therefore cannot probe whether a token exists, guess
+    // the owning principal against a distinct error, or retry the
+    // same token with a corrected principal; the legitimate owner
+    // whose token was presented by someone else falls back to a
+    // fresh connect. (Post-auth capacity failures from connect keep
+    // their distinct errors: they are reachable only with the right
+    // principal and token.)
+    let uniform = "invalid resume token"
+    let _ = h.prune_revoked_sessions(now_ms)
+    let _ = h.prune_resume_sessions(now_ms)
+    if token.is_empty() { return .Err(uniform) }
+    let hash = rt_sha256_hex(token)
+    let found = h.resume_by_token.lookup(hash.clone())
+    let at = match found {
+        .Some(v) => v,
+        .None => return .Err(uniform),
+    }
+    let snap = h.resume_sessions[at].clone()
+    // Consume on presentation, before any principal check.
+    h.resume_forget(at)
+    h.resume_compact()
+    if snap.gone { return .Err(uniform) }
+    let v = rt_validate_principal(p, now_ms)
+    match v { .Ok(_) => {}, .Err(_) => return .Err(uniform) }
+    if h.is_revoked(p.session_id) { return .Err(uniform) }
+    if snap.user != p.user || snap.session_id != p.session_id
+        || snap.tenant != p.tenant {
+        return .Err(uniform)
+    }
+    if h.cfg.require_tenant_scoped_principals
+        && !principal_tenant_scopes_bound(p) {
+        return .Err(uniform)
+    }
+    // A cursor past every envelope this hub has issued cannot be
+    // legitimate for this hub (spoofed, or minted by a previous hub
+    // incarnation whose ids restarted): trusting it would silently
+    // skip all missed replay with no resync signal. Replay from the
+    // start of the bounded buffer instead and flag resync.
+    let cursor = last_seen_id
+    let cursor_future = cursor > h.last_envelope_id()
+    if cursor_future { cursor = 0 }
+    // Resume is a reconnect of a proven connection, not fresh churn:
+    // exempt it from the connect-rate bucket.
+    h.connect_rate_bypass = true
+    let conn_r = h.connect(p, now_ms)
+    h.connect_rate_bypass = false
+    let id = match conn_r { .Ok(v) => v, .Err(m) => return .Err(m) }
+    // Restore rooms/subscriptions the new principal still authorizes.
+    // Hub-driven restore is not client traffic and bypasses the rate
+    // bucket, however small the configured burst is.
+    h.rate_bypass = true
+    let rooms_restored: u64 = 0
+    for room in snap.rooms {
+        if !rt_scopes_allow(p.scopes, "join", room) { continue }
+        let joined = h.join(id, room, now_ms)
+        if joined is .Ok(true) { rooms_restored = rooms_restored + 1 }
+    }
+    let subscriptions_restored: u64 = 0
+    for pattern in snap.subscriptions {
+        if !rt_scopes_allow(p.scopes, "subscribe", pattern) { continue }
+        let subbed = h.subscribe(id, pattern, now_ms)
+        if subbed is .Ok(true) {
+            subscriptions_restored = subscriptions_restored + 1
+        }
+    }
+    h.rate_bypass = false
+    // Collect missed envelopes: undelivered + replay log, dedup by id.
+    // Replay is re-authorized against the NEW principal's scopes: a
+    // downgrade since disconnect (join/subscribe scope removed) must
+    // not still deliver that room/topic traffic. DM/broadcast
+    // envelopes carry neither room nor topic and pass.
+    let withheld: u64 = 0
+    let missed = Vec.new<Envelope>()
+    for e in snap.undelivered {
+        if e.id > cursor {
+            if rt_replay_authorized(p.scopes, e) {
+                missed.push(e.clone())
+            } else {
+                withheld = withheld + 1
+            }
+        }
+    }
+    let replay_i = h.replay_head
+    loop {
+        if replay_i >= h.replay.len() { break }
+        let entry = h.replay[replay_i]
+        replay_i = replay_i + 1
+        if entry.envelope.id <= cursor { continue }
+        if !rt_contains_str(entry.recipients, p.user) { continue }
+        if !rt_replay_authorized(p.scopes, entry.envelope) {
+            withheld = withheld + 1
+            continue
+        }
+        let dup = false
+        for m in missed {
+            if m.id == entry.envelope.id { dup = true }
+        }
+        if !dup { missed.push(entry.envelope.clone()) }
+    }
+    // Insertion sort by envelope id (bounded by the replay caps).
+    let sorted = Vec.new<Envelope>()
+    for e in missed {
+        let pos = sorted.len()
+        let j: u64 = 0
+        loop {
+            if j >= sorted.len() { break }
+            if e.id < sorted[j].id {
+                pos = j
+                break
+            }
+            j = j + 1
+        }
+        let next = Vec.new<Envelope>()
+        let k: u64 = 0
+        loop {
+            if k >= sorted.len() { break }
+            if k == pos { next.push(e.clone()) }
+            next.push(sorted[k].clone())
+            k = k + 1
+        }
+        if pos >= sorted.len() { next.push(e.clone()) }
+        sorted = next
+    }
+    let resync = snap.truncated || cursor_future
+        || cursor < h.replay_floor_id || withheld > 0
+    // Place replay at the head of the new outbox, under the same
+    // per-connection and hub-wide caps as live delivery: resume must
+    // not become a way to hold replay_max_bytes per connection past
+    // outbox/global budgets. Oldest replay is trimmed first and the
+    // trim is signalled as resync_required.
+    let idx = h.conn_index(id).to_u64()
+    let c = h.conns[idx].clone()
+    let bytes: u64 = 0
+    for e in sorted { bytes = bytes + envelope_size(e) }
+    let others_bytes = h.queued_bytes_total - c.outbox_bytes
+    let headroom = if others_bytes >= h.cfg.global_outbox_max_bytes {
+        0
+    } else {
+        h.cfg.global_outbox_max_bytes - others_bytes
+    }
+    loop {
+        if sorted.len() <= h.cfg.outbox_max_messages
+            && bytes <= h.cfg.outbox_max_bytes
+            && bytes <= headroom {
+            break
+        }
+        if sorted.is_empty() { break }
+        bytes = bytes - envelope_size(sorted[0])
+        sorted = sorted.slice(1, sorted.len())
+        resync = true
+    }
+    h.queued_bytes_total = h.queued_bytes_total - c.outbox_bytes + bytes
+    c.outbox = sorted.clone()
+    c.outbox_bytes = bytes
+    c.status = snap.status
+    // Restoring rooms/subscriptions is hub work, not client traffic:
+    // it must not eat the resumed connection's rate budget.
+    c.rate_tokens_milli = h.cfg.client_rate_burst * 1000
+    c.rate_last_ms = now_ms
+    h.conns[idx] = c
+    let token_r = h.issue_resume_token(id, entropy, now_ms)
+    let new_token = match token_r {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    h.resumed_total = h.resumed_total + 1
+    h.emit("resumed", id, p.user, "", status_name(snap.status), now_ms)
+    .Ok(ResumeResult {
+        connection_id: id,
+        resume_token: new_token,
+        replay: sorted,
+        resync_required: resync,
+        rooms_restored: rooms_restored,
+        subscriptions_restored: subscriptions_restored,
+    })
 }
 
 fn rt_snapshot(c: ConnState) -> Connection {
@@ -1103,12 +2685,25 @@ pub fn Hub.connection_count(h: Hub) -> u64 {
     h.open_count()
 }
 
+// Open connections for one tenant (the fairness-cap accounting).
+pub fn Hub.tenant_connection_count(h: Hub, tenant: str) -> u64 {
+    h.tenant_open.lookup(tenant) ?? 0
+}
+
+// Highest envelope id this hub has issued (0 = none yet). A resume /
+// Last-Event-ID cursor above this is impossible for this hub —
+// spoofed or from a previous incarnation — and must not be trusted
+// as an ack/replay cursor (see Hub.resume, sse_last_event_id_bounded).
+pub fn Hub.last_envelope_id(h: Hub) -> u64 {
+    h.next_envelope_id - 1
+}
+
 // Open connections only; closed slow consumers awaiting disconnect are
 // in all_connections.
 pub fn Hub.connections(h: Hub) -> Vec<Connection> {
     let out = Vec.new<Connection>()
     for c in h.conns {
-        if !c.closed { out.push(rt_snapshot(c)) }
+        if !c.forgotten && !c.closed { out.push(rt_snapshot(c)) }
     }
     out
 }
@@ -1116,26 +2711,25 @@ pub fn Hub.connections(h: Hub) -> Vec<Connection> {
 pub fn Hub.all_connections(h: Hub) -> Vec<Connection> {
     let out = Vec.new<Connection>()
     for c in h.conns {
-        out.push(rt_snapshot(c))
+        if !c.forgotten { out.push(rt_snapshot(c)) }
     }
     out
 }
 
 pub fn Hub.user_connections(h: Hub, user: str) -> Vec<u64> {
-    let out = Vec.new<u64>()
-    for c in h.conns {
-        if !c.closed && c.user == user { out.push(c.id) }
-    }
-    out
+    h.user_pos.lookup(user) ?? Vec.new<u64>()
 }
 
 pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) -> Result<bool, str> {
+    let now_ms = h.guard_now(now_ms)
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
+    let allowed = h.rate_consume(idx, now_ms)
+    match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let c = h.conns[idx].clone()
     let changed = status_name(c.status) != status_name(status)
     c.status = status
-    c.last_seen_ms = now_ms
+    if now_ms > c.last_seen_ms { c.last_seen_ms = now_ms }
     h.conns[idx] = c.clone()
     if changed {
         h.emit("status_changed", id, c.user, "", status_name(status), now_ms)
@@ -1148,46 +2742,83 @@ pub fn Hub.set_status(mut h: Hub, id: u64, status: PresenceStatus, now_ms: u64) 
 // principal past its expiry: an expired or revoked connection reads
 // as dead here and is expired by sweep.
 pub fn Hub.touch(mut h: Hub, id: u64, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(_) => return false }
-    let c = h.conns[idx].clone()
-    c.last_seen_ms = now_ms
-    c.last_ping_ms = now_ms
-    h.conns[idx] = c
+    // Inbound activity is rate-limited like any client operation, so
+    // a ping flood cannot buy unlimited pong/CPU work or keep a
+    // flooding connection alive forever: refused touches do not
+    // refresh the heartbeat clock and sweep will expire the flooder.
+    let allowed = h.rate_consume(idx, now_ms)
+    match allowed { .Ok(_) => {}, .Err(_) => return false }
+    h.refresh(id, now_ms)
     true
 }
 
+fn rt_status_rank(status: PresenceStatus) -> u64 {
+    if status is .Online { 4 }
+    else if status is .Busy { 3 }
+    else if status is .Away { 2 }
+    else { 1 }
+}
+
+// Full per-user presence across every device and room. This is a
+// trusted server view: never send it to a room member as-is, use
+// presence(room), which is scoped to that room.
 fn rt_presence_for(h: Hub, user: str) -> Option<Presence> {
     let ids = Vec.new<u64>()
     let rooms = Vec.new<str>()
     let last_seen: u64 = 0
     let best = PresenceStatus.Offline
     let rank: u64 = 0
-    for c in h.conns {
-        if c.closed || c.user != user { continue }
+    for id in h.user_connections(user) {
+        let idx = h.conn_index(id)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()]
+        if c.closed { continue }
         ids.push(c.id)
         for r in c.rooms {
             if !rt_contains_str(rooms, r) { rooms.push(r.clone()) }
         }
         if c.last_seen_ms > last_seen { last_seen = c.last_seen_ms }
-        // Online beats busy beats away beats offline.
-        let r: u64 = 0
-        if c.status is .Online { r = 4 }
-        else if c.status is .Busy { r = 3 }
-        else if c.status is .Away { r = 2 }
-        else { r = 1 }
+        let r = rt_status_rank(c.status)
         if r > rank {
             rank = r
             best = c.status
         }
     }
-    if ids.is_empty() { return .None }
+    if ids.is_empty() {
+        // Within the resume grace window the user reads as Away
+        // instead of flapping offline/online on a brief reconnect.
+        let slots = h.resume_by_user.lookup(user.clone())
+            ?? Vec.new<u64>()
+        for at in slots {
+            let snap = h.resume_sessions[at]
+            if snap.gone { continue }
+            // Past the grace window the snapshot is dead even if no
+            // prune/sweep has run yet (hub clock high-water mark).
+            if rt_elapsed(h.last_now_ms, snap.disconnected_at_ms)
+                > h.cfg.resume_grace_ms {
+                continue
+            }
+            return .Some(Presence {
+                user: user.clone(),
+                status: .Away,
+                connections: Vec.new<u64>(),
+                rooms: snap.rooms.clone(),
+                last_seen_ms: snap.last_seen_ms,
+                seq: h.next_event_seq - 1,
+            })
+        }
+        return .None
+    }
     .Some(Presence {
         user: user.clone(),
         status: best,
         connections: ids,
         rooms: rooms,
         last_seen_ms: last_seen,
+        seq: h.next_event_seq - 1,
     })
 }
 
@@ -1195,34 +2826,95 @@ pub fn Hub.presence_of(h: Hub, user: str) -> Option<Presence> {
     rt_presence_for(h, user)
 }
 
+// Online means at least one open connection whose status is not
+// Offline. A connection that set itself Offline is not online, and
+// a resume-pending user is Away, not online.
 pub fn Hub.is_online(h: Hub, user: str) -> bool {
-    h.user_connections(user).len() > 0
+    for id in h.user_connections(user) {
+        let idx = h.conn_index(id)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()]
+        if !c.closed && !(c.status is .Offline) {
+            return true
+        }
+    }
+    false
 }
 
-// Aggregated presence of every user with a connection in the room.
+// Presence of every user in the room, scoped to the room: only
+// connections actually in this room contribute, `rooms` is exactly
+// [room], `connections` is always empty (connection ids and device
+// counts never leak to members), and nothing about the user's other
+// rooms, devices outside the room, or activity elsewhere leaks into
+// the snapshot. Safe to fan out to room members. Trusted server
+// views that do expose ids — presence_of, room_members, subscribers,
+// connection snapshots, raw presence events — must never be fanned
+// out as-is; use presence_event_for_client for event deltas.
 pub fn Hub.presence(h: Hub, room: str) -> Vec<Presence> {
     let out = Vec.new<Presence>()
     let ri = h.room_index(room)
     if ri < 0 { return out }
-    let users = Vec.new<str>()
+    // Single pass over members, aggregating per user through a hash
+    // index (first-appearance order preserved). The nested
+    // members x users scan this replaces was quadratic in room size.
+    let at_by_user = Map.new<str, u64>()
     for member in h.room_list[ri.to_u64()].members {
+        if member == 0 { continue }
         let idx = h.conn_index(member)
         if idx < 0 { continue }
-        let user = h.conns[idx.to_u64()].user.clone()
-        if !rt_contains_str(users, user) { users.push(user) }
+        let c = h.conns[idx.to_u64()]
+        if c.closed { continue }
+        let at = at_by_user.lookup(c.user.clone())
+        match at {
+            .Some(pos) => {
+                let p = out[pos].clone()
+                if c.last_seen_ms > p.last_seen_ms {
+                    p.last_seen_ms = c.last_seen_ms
+                }
+                if rt_status_rank(c.status) > rt_status_rank(p.status) {
+                    p.status = c.status
+                }
+                out[pos] = p
+            },
+            .None => {
+                at_by_user.insert(c.user.clone(), out.len())
+                out.push(Presence {
+                    user: c.user.clone(),
+                    status: c.status,
+                    connections: Vec.new<u64>(),
+                    rooms: [room.clone()],
+                    last_seen_ms: c.last_seen_ms,
+                    seq: h.next_event_seq - 1,
+                })
+            },
+        }
     }
-    for user in users {
-        let p = rt_presence_for(h, user)
-        if p is .Some(v) { out.push(v) }
+    // Offline is invisible mode: a user whose every in-room device
+    // set Offline must not appear in a snapshot documented as safe
+    // to fan out to room members (online_users already excluded
+    // them; presence() leaked their membership/activity).
+    let visible = Vec.new<Presence>()
+    for p in out {
+        if !(p.status is .Offline) { visible.push(p.clone()) }
+    }
+    visible
+}
+
+// Users present in the room who are not Offline.
+pub fn Hub.online_users(h: Hub, room: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for p in h.presence(room) {
+        if !(p.status is .Offline) { out.push(p.user.clone()) }
     }
     out
 }
 
-pub fn Hub.online_users(h: Hub, room: str) -> Vec<str> {
-    let out = Vec.new<str>()
-    for p in h.presence(room) {
-        out.push(p.user.clone())
-    }
+// Client-safe copy of a presence event: the connection id (a
+// targetable hub handle, for server routing/logging only) is zeroed.
+// Fan out this form, never the raw drain_events() output.
+pub fn presence_event_for_client(e: PresenceEvent) -> PresenceEvent {
+    let out = e.clone()
+    out.connection_id = 0
     out
 }
 
@@ -1232,9 +2924,10 @@ pub fn Hub.online_users(h: Hub, room: str) -> Vec<str> {
 // capacity). Capacity 0 selects the config default; Ok(false) when the
 // room already exists.
 pub fn Hub.create_room(mut h: Hub, name: str, capacity: u64, now_ms: u64) -> Result<bool, str> {
+    let now_ms = h.guard_now(now_ms)
     if !valid_name(name) { return .Err("invalid room name: ${name}") }
     if h.room_index(name) >= 0 { return .Ok(false) }
-    if h.cfg.max_rooms > 0 && h.room_list.len() >= h.cfg.max_rooms {
+    if h.cfg.max_rooms > 0 && h.room_count_n >= h.cfg.max_rooms {
         return .Err("room limit reached")
     }
     let cap = if capacity == 0 { h.cfg.default_room_capacity } else { capacity }
@@ -1243,17 +2936,25 @@ pub fn Hub.create_room(mut h: Hub, name: str, capacity: u64, now_ms: u64) -> Res
         capacity: cap,
         created_at_ms: now_ms,
         members: Vec.new<u64>(),
+        member_pos: Map.new<u64, u64>(),
+        member_count: 0,
+        persistent: true,
+        gone: false,
     })
+    h.room_pos.insert(name.clone(), h.room_list.len() - 1)
+    h.room_count_n = h.room_count_n + 1
     h.emit("room_created", 0, "", name, "", now_ms)
     .Ok(true)
 }
 
 // Close a room, evicting every member. False when unknown.
 pub fn Hub.close_room(mut h: Hub, name: str, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
     let ri = h.room_index(name)
     if ri < 0 { return false }
     let members = h.room_list[ri.to_u64()].members.clone()
     for member in members {
+        if member == 0 { continue }
         let idx = h.conn_index(member)
         if idx < 0 { continue }
         let c = h.conns[idx.to_u64()].clone()
@@ -1261,21 +2962,21 @@ pub fn Hub.close_room(mut h: Hub, name: str, now_ms: u64) -> bool {
         h.conns[idx.to_u64()] = c.clone()
         h.emit("room_left", member, c.user, name, "", now_ms)
     }
-    let out = Vec.new<RoomState>()
-    for r in h.room_list {
-        if r.name != name { out.push(r.clone()) }
-    }
-    h.room_list = out
+    h.forget_room(ri.to_u64())
     h.emit("room_closed", 0, "", name, "", now_ms)
     true
 }
 
 fn rt_room_snapshot(r: RoomState) -> Room {
+    let members = Vec.new<u64>()
+    for member in r.members {
+        if member != 0 { members.push(member) }
+    }
     Room {
         name: r.name.clone(),
         capacity: r.capacity,
         created_at_ms: r.created_at_ms,
-        members: r.members.clone(),
+        members: members,
     }
 }
 
@@ -1288,23 +2989,25 @@ pub fn Hub.room(h: Hub, name: str) -> Option<Room> {
 pub fn Hub.rooms(h: Hub) -> Vec<Room> {
     let out = Vec.new<Room>()
     for r in h.room_list {
-        out.push(rt_room_snapshot(r))
+        if !r.gone { out.push(rt_room_snapshot(r)) }
     }
     out
 }
 
 pub fn Hub.room_count(h: Hub) -> u64 {
-    h.room_list.len()
+    h.room_count_n
 }
 
 pub fn Hub.room_members(h: Hub, name: str) -> Vec<u64> {
     let ri = h.room_index(name)
     if ri < 0 { return Vec.new<u64>() }
-    h.room_list[ri.to_u64()].members.clone()
+    rt_room_snapshot(h.room_list[ri.to_u64()].clone()).members
 }
 
 pub fn Hub.room_member_count(h: Hub, name: str) -> u64 {
-    h.room_members(name).len()
+    let ri = h.room_index(name)
+    if ri < 0 { return 0 }
+    h.room_list[ri.to_u64()].member_count
 }
 
 // Join a room, auto-creating it with the default capacity when absent.
@@ -1313,6 +3016,7 @@ pub fn Hub.room_member_count(h: Hub, name: str) -> u64 {
 // a member; Err when unauthorized, full, expired/revoked, or the
 // connection is unknown/closed.
 pub fn Hub.join(mut h: Hub, id: u64, name: str, now_ms: u64) -> Result<bool, str> {
+    let now_ms = h.guard_now(now_ms)
     if !valid_name(name) { return .Err("invalid room name: ${name}") }
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
@@ -1320,29 +3024,50 @@ pub fn Hub.join(mut h: Hub, id: u64, name: str, now_ms: u64) -> Result<bool, str
         return .Err("not authorized to join room: ${name}")
     }
     if rt_contains_str(h.conns[idx].rooms, name) { return .Ok(false) }
+    if h.conns[idx].rooms.len() >= h.cfg.max_rooms_per_connection {
+        return .Err("per-connection room limit reached")
+    }
+    let allowed = h.rate_consume(idx, now_ms)
+    match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
     if h.room_index(name) < 0 {
-        let created = h.create_room(name, 0, now_ms)
-        match created {
-            .Ok(_) => {},
-            .Err(m) => return .Err(m),
+        if h.cfg.max_rooms > 0 && h.room_count_n >= h.cfg.max_rooms {
+            return .Err("room limit reached")
         }
+        h.room_list.push(RoomState {
+            name: name.clone(),
+            capacity: h.cfg.default_room_capacity,
+            created_at_ms: now_ms,
+            members: Vec.new<u64>(),
+            member_pos: Map.new<u64, u64>(),
+            member_count: 0,
+            persistent: false,
+            gone: false,
+        })
+        h.room_pos.insert(name.clone(), h.room_list.len() - 1)
+        h.room_count_n = h.room_count_n + 1
+        h.emit("room_created", 0, "", name, "", now_ms)
     }
     let ri = h.room_index(name).to_u64()
-    let r = h.room_list[ri].clone()
-    if r.capacity > 0 && r.members.len() >= r.capacity {
+    if h.room_list[ri].capacity > 0
+        && h.room_list[ri].member_count >= h.room_list[ri].capacity {
         return .Err("room is full: ${name}")
     }
-    r.members.push(id)
-    h.room_list[ri] = r
-    let c = h.conns[idx].clone()
-    c.rooms.push(name.clone())
-    c.last_seen_ms = now_ms
-    h.conns[idx] = c.clone()
-    h.emit("room_joined", id, c.user, name, status_name(c.status), now_ms)
+    let slot = h.room_list[ri].members.len()
+    h.room_list[ri].member_pos.insert(id, slot)
+    h.room_list[ri].members.push(id)
+    h.room_list[ri].member_count = h.room_list[ri].member_count + 1
+    h.conns[idx].rooms.push(name.clone())
+    if now_ms > h.conns[idx].last_seen_ms {
+        h.conns[idx].last_seen_ms = now_ms
+    }
+    let user = h.conns[idx].user.clone()
+    let status = status_name(h.conns[idx].status)
+    h.emit("room_joined", id, user, name, status, now_ms)
     .Ok(true)
 }
 
 pub fn Hub.leave(mut h: Hub, id: u64, name: str, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return false }
     let c = h.conns[idx.to_u64()].clone()
@@ -1351,15 +3076,15 @@ pub fn Hub.leave(mut h: Hub, id: u64, name: str, now_ms: u64) -> bool {
     h.conns[idx.to_u64()] = c.clone()
     let ri = h.room_index(name)
     if ri >= 0 {
-        let r = h.room_list[ri.to_u64()].clone()
-        r.members = rt_without_id(r.members, id)
-        h.room_list[ri.to_u64()] = r
+        h.room_remove_member(ri.to_u64(), id)
     }
     h.emit("room_left", id, c.user, name, "", now_ms)
+    h.gc_room(name, now_ms)
     true
 }
 
 pub fn Hub.leave_all(mut h: Hub, id: u64, now_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return 0 }
     let rooms = h.conns[idx.to_u64()].rooms.clone()
@@ -1387,19 +3112,29 @@ pub fn Hub.is_member(h: Hub, id: u64, name: str) -> bool {
 // chat.*.messages, but a chat.*.messages grant may not subscribe to
 // chat.# or # and widen its view.
 pub fn Hub.subscribe(mut h: Hub, id: u64, pattern: str, now_ms: u64) -> Result<bool, str> {
+    let now_ms = h.guard_now(now_ms)
     if !valid_pattern(pattern) { return .Err("invalid topic pattern: ${pattern}") }
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
     if !rt_scopes_allow(h.conns[idx].scopes, "subscribe", pattern) {
         return .Err("not authorized to subscribe: ${pattern}")
     }
-    let c = h.conns[idx].clone()
-    if rt_contains_str(c.subscriptions, pattern) { return .Ok(false) }
-    if c.subscriptions.len() >= h.cfg.max_subscriptions_per_connection {
+    if rt_contains_str(h.conns[idx].subscriptions, pattern) {
+        return .Ok(false)
+    }
+    let allowed = h.rate_consume(idx, now_ms)
+    match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    if rt_contains_str(h.conns[idx].subscriptions, pattern) {
+        return .Ok(false)
+    }
+    if h.conns[idx].subscriptions.len()
+        >= h.cfg.max_subscriptions_per_connection {
         return .Err("subscription limit reached")
     }
-    c.subscriptions.push(pattern.clone())
-    h.conns[idx] = c
+    h.conns[idx].subscriptions.push(pattern.clone())
+    rt_trie_add(mut h.topic_nodes, id, pattern)
+    h.live_subs = h.live_subs + 1
+    h.trie_entries = h.trie_entries + 1
     .Ok(true)
 }
 
@@ -1410,6 +3145,9 @@ pub fn Hub.unsubscribe(mut h: Hub, id: u64, pattern: str) -> bool {
     if !rt_contains_str(c.subscriptions, pattern) { return false }
     c.subscriptions = rt_without_str(c.subscriptions, pattern)
     h.conns[idx.to_u64()] = c
+    // The trie entry goes stale and is filtered at collect time.
+    h.live_subs = h.live_subs - 1
+    h.topic_maybe_rebuild()
     true
 }
 
@@ -1424,15 +3162,21 @@ pub fn Hub.subscriptions(h: Hub, id: u64) -> Vec<str> {
 pub fn Hub.subscribers(h: Hub, topic: str) -> Vec<u64> {
     let out = Vec.new<u64>()
     if !valid_topic(topic) { return out }
-    for c in h.conns {
-        if c.closed { continue }
-        for pattern in c.subscriptions {
-            if topic_matches(pattern, topic) {
-                out.push(c.id)
-                break
-            }
-        }
+    // Trie collect, then validate each candidate against live state
+    // (stale entries from unsubscribe/disconnect churn are filtered)
+    // and dedupe. Sorted by id = connection order, as before.
+    let seen = Map.new<u64, bool>()
+    for entry in rt_trie_collect(h.topic_nodes, topic) {
+        if seen.contains(entry.id) { continue }
+        let idx = h.conn_index(entry.id)
+        if idx < 0 { continue }
+        let c = h.conns[idx.to_u64()]
+        if c.closed || c.forgotten { continue }
+        if !rt_contains_str(c.subscriptions, entry.pattern) { continue }
+        seen.insert(entry.id, true)
+        out.push(entry.id)
     }
+    out.sort()
     out
 }
 
@@ -1453,6 +3197,50 @@ priv fn Hub.validate_envelope(h: Hub, e: Envelope) -> Result<bool, str> {
     if e.payload.len() > h.cfg.max_payload_bytes {
         return .Err("payload exceeds max_payload_bytes")
     }
+    if e.correlation_id.len() > 128 {
+        return .Err("correlation_id exceeds 128 bytes")
+    }
+    if e.stream_id.len() > 128 {
+        return .Err("stream_id exceeds 128 bytes")
+    }
+    .Ok(true)
+}
+
+// Duplicate suppression for client-originated sends: a non-empty
+// correlation_id is the client's message id and must be unique per
+// user within the remembered window (last 1024 accepted). A retry
+// after a lost ack is refused instead of delivered twice; mint a
+// fresh correlation id per message.
+fn rt_seen_key(user: str, correlation_id: str) -> str {
+    // Length-prefixed so ("ab", "c") and ("a", "bc") never collide.
+    "${user.len()}:${user}:${correlation_id}"
+}
+
+priv fn Hub.check_duplicate(mut h: Hub, user: str, correlation_id: str) -> Result<bool, str> {
+    if correlation_id.is_empty() { return .Ok(true) }
+    let key = rt_seen_key(user, correlation_id)
+    if h.seen_pos.contains(key.clone()) {
+        return .Err("duplicate correlation_id: ${correlation_id}")
+    }
+    h.seen_pos.insert(key, true)
+    h.seen_messages.push(SeenMessage {
+        user: user.clone(),
+        correlation_id: correlation_id.clone(),
+    })
+    loop {
+        if h.seen_messages.len() - h.seen_head <= 1024 { break }
+        let old = h.seen_messages[h.seen_head]
+        h.seen_head = h.seen_head + 1
+        let _ = h.seen_pos.remove(
+            rt_seen_key(old.user, old.correlation_id),
+        )
+    }
+    if h.seen_head >= 1024 && h.seen_head * 2 >= h.seen_messages.len() {
+        h.seen_messages = h.seen_messages.slice(
+            h.seen_head, h.seen_messages.len(),
+        )
+        h.seen_head = 0
+    }
     .Ok(true)
 }
 
@@ -1468,17 +3256,33 @@ priv fn Hub.prepare(mut h: Hub, e: Envelope, now_ms: u64) -> Envelope {
 // Cut off a slow consumer: out of its rooms, subscriptions and outbox
 // cleared, record kept (closed) until the caller disconnects it.
 priv fn Hub.cut_off(mut h: Hub, id: u64, now_ms: u64) {
+    let pre = h.conn_index(id)
+    if pre < 0 { return }
+    if h.conns[pre.to_u64()].closed { return }
+    h.snapshot_resume(h.conns[pre.to_u64()].clone(), now_ms)
     h.strip_rooms(id, now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return }
     let c = h.conns[idx.to_u64()].clone()
+    if c.closed { return }
+    h.live_subs = h.live_subs - c.subscriptions.len()
+    h.queued_bytes_total = h.queued_bytes_total
+        - c.outbox_bytes - c.inflight_bytes
+    rt_index_remove(mut h.user_pos, c.user, id)
+    h.open_count_n = h.open_count_n - 1
+    h.closed_count_n = h.closed_count_n + 1
+    h.tenant_open_sub(c.tenant.clone())
     c.subscriptions = Vec.new<str>()
     c.outbox = Vec.new<Envelope>()
     c.outbox_bytes = 0
+    c.inflight = Vec.new<Envelope>()
+    c.inflight_bytes = 0
     c.closed = true
+    c.closed_at_ms = now_ms
     c.close_reason = "slow_consumer"
     c.status = .Offline
     h.conns[idx.to_u64()] = c.clone()
+    h.topic_maybe_rebuild()
     h.disconnected_total = h.disconnected_total + 1
     h.emit("slow_consumer", id, c.user, "", "slow_consumer", now_ms)
 }
@@ -1486,47 +3290,92 @@ priv fn Hub.cut_off(mut h: Hub, id: u64, now_ms: u64) {
 priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: Delivery) {
     let idx = h.conn_index(id)
     if idx < 0 { return }
-    let c = h.conns[idx.to_u64()].clone()
-    if c.closed { return }
+    let at = idx.to_u64()
+    if h.conns[at].closed { return }
     d.targeted = d.targeted + 1
     let size = envelope_size(e)
     let max_msgs = h.cfg.outbox_max_messages
     let max_bytes = h.cfg.outbox_max_bytes
-    let fits = c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes
-    if fits {
-        c.outbox.push(e.clone())
-        c.outbox_bytes = c.outbox_bytes + size
-        h.conns[idx.to_u64()] = c
+    // Per-connection caps count queued + inflight together. Counting
+    // only the outbox let take_for_delivery free the cap, a refill
+    // fill it again, and nack/requeue then restore the inflight
+    // window on top — outbox at cap + inflight, every cycle. With
+    // the total invariant, nack/requeue can never push the outbox
+    // past either cap; ack (or drain) is what frees room.
+    // Fast path in place: cloning ConnState per delivery copies the
+    // outbox, scopes and subscription lists for every envelope.
+    if h.queued_bytes_total + size <= h.cfg.global_outbox_max_bytes
+        && h.conns[at].outbox.len() + h.conns[at].inflight.len()
+            < max_msgs
+        && h.conns[at].outbox_bytes + h.conns[at].inflight_bytes
+            + size <= max_bytes {
+        h.conns[at].outbox.push(e.clone())
+        h.conns[at].outbox_bytes = h.conns[at].outbox_bytes + size
+        h.queued_bytes_total = h.queued_bytes_total + size
         d.queued = d.queued + 1
         h.queued_total = h.queued_total + 1
         return
     }
-    // Outbox full (or the envelope alone exceeds the byte cap).
-    if h.cfg.policy is .Disconnect {
+    let c = h.conns[at].clone()
+    let fits = c.outbox.len() + c.inflight.len() < max_msgs
+        && c.outbox_bytes + c.inflight_bytes + size <= max_bytes
+    // A full outbox under Disconnect policy cuts the slow consumer
+    // even when the hub-wide budget is also exhausted: checking the
+    // global budget first let slow consumers survive (and keep
+    // holding their queues) exactly when memory pressure was worst.
+    if !fits && h.cfg.policy is .Disconnect {
         d.dropped = d.dropped + 1
         d.disconnected.push(id)
         h.dropped_total = h.dropped_total + 1
         h.cut_off(id, now_ms)
         return
     }
+    // Hub-wide budget: per-connection caps alone still allow
+    // max_connections x outbox_max_bytes of queued memory. When the
+    // global budget is exhausted the envelope is dropped and counted
+    // for this target; other connections keep what they hold.
+    if h.queued_bytes_total + size > h.cfg.global_outbox_max_bytes {
+        d.dropped = d.dropped + 1
+        h.dropped_total = h.dropped_total + 1
+        return
+    }
+    if fits {
+        c.outbox.push(e.clone())
+        c.outbox_bytes = c.outbox_bytes + size
+        h.conns[idx.to_u64()] = c
+        h.queued_bytes_total = h.queued_bytes_total + size
+        d.queued = d.queued + 1
+        h.queued_total = h.queued_total + 1
+        return
+    }
+    // Outbox full (or the envelope alone exceeds the byte cap).
+    // Disconnect policy was handled above, before the global check.
     if h.cfg.policy is .CoalesceLatest {
         // Replace a queued envelope for the same stream in place.
         let i: u64 = 0
         loop {
             if i >= c.outbox.len() { break }
             let q = c.outbox[i]
+            // Same stream only: event/room/topic plus the exact
+            // sender connection/user and stream_id. Two server
+            // sources (from_connection 0) must set distinct
+            // stream_ids or they are one stream by definition.
             if q.event == e.event && q.room == e.room && q.topic == e.topic
-                && q.from_user == e.from_user {
+                && q.from_user == e.from_user
+                && q.from_connection == e.from_connection
+                && q.stream_id == e.stream_id {
                 let old_size = envelope_size(q)
-                if c.outbox_bytes - old_size + size <= max_bytes {
+                if c.outbox_bytes + c.inflight_bytes - old_size + size
+                    <= max_bytes {
                     c.outbox_bytes = c.outbox_bytes - old_size + size
+                    h.queued_bytes_total = h.queued_bytes_total
+                        - old_size + size
                     c.outbox[i] = e.clone()
                     h.conns[idx.to_u64()] = c
                     d.coalesced = d.coalesced + 1
                     h.coalesced_total = h.coalesced_total + 1
                     return
                 }
-                break
             }
             i = i + 1
         }
@@ -1534,22 +3383,32 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
         h.dropped_total = h.dropped_total + 1
         return
     }
-    if h.cfg.policy is .DropOldest && size <= max_bytes {
-        // Evict from the head until the new envelope fits.
+    if h.cfg.policy is .DropOldest && size <= max_bytes
+        && c.inflight.len() < max_msgs
+        && c.inflight_bytes + size <= max_bytes {
+        // Evict from the head until the new envelope fits. (Skipped
+        // entirely when the inflight window alone fills the caps:
+        // evicting queued envelopes could never make room then.)
         loop {
-            if c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes {
+            if c.outbox.len() + c.inflight.len() < max_msgs
+                && c.outbox_bytes + c.inflight_bytes + size
+                    <= max_bytes {
                 break
             }
             if c.outbox.is_empty() { break }
             let evicted = c.outbox[0]
             c.outbox_bytes = c.outbox_bytes - envelope_size(evicted)
+            h.queued_bytes_total = h.queued_bytes_total
+                - envelope_size(evicted)
             c.outbox = c.outbox.slice(1, c.outbox.len())
             d.dropped = d.dropped + 1
             h.dropped_total = h.dropped_total + 1
         }
-        if c.outbox.len() < max_msgs && c.outbox_bytes + size <= max_bytes {
+        if c.outbox.len() + c.inflight.len() < max_msgs
+            && c.outbox_bytes + c.inflight_bytes + size <= max_bytes {
             c.outbox.push(e.clone())
             c.outbox_bytes = c.outbox_bytes + size
+            h.queued_bytes_total = h.queued_bytes_total + size
             h.conns[idx.to_u64()] = c
             d.queued = d.queued + 1
             h.queued_total = h.queued_total + 1
@@ -1562,7 +3421,115 @@ priv fn Hub.enqueue_one(mut h: Hub, id: u64, e: Envelope, now_ms: u64, mut d: De
 }
 
 priv fn Hub.deliver(mut h: Hub, targets: Vec<u64>, e: Envelope, now_ms: u64) -> Delivery {
+    h.deliver_extra(targets, Vec.new<str>(), e, now_ms)
+}
+
+// `extra_recipients` are users with no live target connection who
+// must still find this envelope in the replay log on resume (a DM to
+// an offline user, a broadcast while they were away).
+priv fn Hub.deliver_extra(mut h: Hub, targets: Vec<u64>, extra_recipients: Vec<str>, e: Envelope, now_ms: u64) -> Delivery {
+    // queued_bytes_total is maintained incrementally at every
+    // outbox/inflight mutation; recomputing it here scanned every
+    // connection on every publish.
     let prepared = h.prepare(e, now_ms)
+    // Replay log for reconnect/resume, bounded by count and bytes;
+    // eviction advances the floor so resume can signal resync.
+    if !targets.is_empty() || !extra_recipients.is_empty()
+        || h.resume_live > 0 {
+        let recipients = Vec.new<str>()
+        let seen_user = Map.new<str, bool>()
+        for id in targets {
+            let idx = h.conn_index(id)
+            if idx < 0 { continue }
+            let user = h.conns[idx.to_u64()].user.clone()
+            if !seen_user.contains(user.clone()) {
+                seen_user.insert(user.clone(), true)
+                recipients.push(user)
+            }
+        }
+        for user in extra_recipients {
+            if !seen_user.contains(user.clone()) {
+                seen_user.insert(user.clone(), true)
+                recipients.push(user.clone())
+            }
+        }
+        // Resume-pending users also missed room/topic traffic they
+        // were subscribed to when they disconnected. Candidates come
+        // from the room index / topic trie, validated against the
+        // live snapshot; a DM/broadcast (no room/topic) skips this
+        // entirely because extra_recipients already covers it.
+        if !prepared.room.is_empty() {
+            let users = h.resume_by_room.lookup(prepared.room.clone())
+                ?? Vec.new<str>()
+            for user in users {
+                if seen_user.contains(user.clone()) { continue }
+                let slots = h.resume_by_user.lookup(user.clone())
+                    ?? Vec.new<u64>()
+                for at in slots {
+                    let snap = h.resume_sessions[at]
+                    if snap.gone { continue }
+                    if rt_elapsed(now_ms, snap.disconnected_at_ms)
+                        > h.cfg.resume_grace_ms {
+                        continue
+                    }
+                    if rt_contains_str(snap.rooms, prepared.room) {
+                        seen_user.insert(user.clone(), true)
+                        recipients.push(user.clone())
+                        break
+                    }
+                }
+            }
+        }
+        if !prepared.topic.is_empty() {
+            for entry in rt_trie_collect(
+                h.resume_topic_nodes, prepared.topic,
+            ) {
+                if entry.id == 0 { continue }
+                let at = entry.id - 1
+                if at >= h.resume_sessions.len() { continue }
+                let snap = h.resume_sessions[at]
+                if snap.gone { continue }
+                if rt_elapsed(now_ms, snap.disconnected_at_ms)
+                    > h.cfg.resume_grace_ms {
+                    continue
+                }
+                if seen_user.contains(snap.user.clone()) { continue }
+                if !rt_contains_str(snap.subscriptions, entry.pattern) {
+                    continue
+                }
+                seen_user.insert(snap.user.clone(), true)
+                recipients.push(snap.user.clone())
+            }
+        }
+        if !recipients.is_empty() {
+        let entry_bytes = envelope_size(prepared) + recipients.len() * 32
+        h.replay.push(ReplayEntry {
+            envelope: prepared.clone(),
+            recipients: recipients,
+            bytes: entry_bytes,
+        })
+        h.replay_bytes = h.replay_bytes + entry_bytes
+        loop {
+            if h.replay.len() - h.replay_head
+                <= h.cfg.replay_max_messages
+                && h.replay_bytes <= h.cfg.replay_max_bytes {
+                break
+            }
+            if h.replay_head >= h.replay.len() { break }
+            let old = h.replay[h.replay_head]
+            h.replay_head = h.replay_head + 1
+            if old.envelope.id > h.replay_floor_id {
+                h.replay_floor_id = old.envelope.id
+            }
+            h.replay_bytes = h.replay_bytes - old.bytes
+        }
+        if h.replay_head >= 1024
+            && h.replay_head * 2 >= h.replay.len() {
+            h.replay = h.replay.slice(h.replay_head, h.replay.len())
+            h.replay_head = 0
+        }
+        }
+    }
     let d = Delivery {
         envelope_id: prepared.id,
         targeted: 0,
@@ -1592,6 +3559,7 @@ priv fn Hub.stamp_from(h: Hub, idx: u64, e: Envelope, now_ms: u64) -> Envelope {
 // Trusted server operation: send to one connection. Never forward a
 // raw client envelope through this; use send_to_from for client DMs.
 pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     let v = h.validate_envelope(e)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     if !h.is_connected(id) { return .Err("unknown or closed connection: ${id}") }
@@ -1601,6 +3569,7 @@ pub fn Hub.send_to(mut h: Hub, id: u64, e: Envelope, now_ms: u64) -> Result<Deli
 // Client direct message: requires a send scope covering the target's
 // user, and the sender identity/timestamp are hub-stamped.
 pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     let live = h.live_conn(sender_id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
     let tidx = h.conn_index(target_id)
@@ -1612,18 +3581,29 @@ pub fn Hub.send_to_from(mut h: Hub, sender_id: u64, target_id: u64, e: Envelope,
         return .Err("not authorized to send to user: ${target_user}")
     }
     let out = h.stamp_from(idx, e, now_ms)
+    // A DM is neither room nor topic traffic: client-set room/topic
+    // would otherwise enrol resume-pending room members/subscribers
+    // as replay recipients for a private message.
+    out.room = ""
+    out.topic = ""
     let v = h.validate_envelope(out)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
-    let _ = h.touch(sender_id, now_ms)
+    let allowed = h.rate_consume(idx, now_ms)
+    match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let fresh = h.check_duplicate(h.conns[idx].user.clone(), out.correlation_id)
+    match fresh { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    h.refresh(sender_id, now_ms)
     .Ok(h.deliver([target_id], out, now_ms))
 }
 
 // Every open connection belonging to the user (multi-device fan-out).
 // Trusted server operation.
 pub fn Hub.send_to_user(mut h: Hub, user: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     let v = h.validate_envelope(e)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
-    .Ok(h.deliver(h.user_connections(user), e, now_ms))
+    // Offline but resume-pending users still get this on resume.
+    .Ok(h.deliver_extra(h.user_connections(user), [user.clone()], e, now_ms))
 }
 
 // Every open connection on the hub. Trusted server operation.
@@ -1636,6 +3616,7 @@ pub fn Hub.broadcast(mut h: Hub, e: Envelope, now_ms: u64) -> Result<Delivery, s
 // client broadcast: the sender must hold a broadcast:* scope and the
 // envelope's sender/timestamp are hub-stamped.
 pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     let out = e.clone()
     if exclude_id > 0 {
         let live = h.live_conn(exclude_id, now_ms)
@@ -1644,17 +3625,45 @@ pub fn Hub.broadcast_except(mut h: Hub, exclude_id: u64, e: Envelope, now_ms: u6
             return .Err("not authorized to broadcast")
         }
         out = h.stamp_from(idx, e, now_ms)
+        out.room = ""
+        out.topic = ""
     }
     let v = h.validate_envelope(out)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let targets = Vec.new<u64>()
     for c in h.conns {
-        if !c.closed && c.id != exclude_id { targets.push(c.id) }
+        if !c.forgotten && !c.closed && c.id != exclude_id {
+            targets.push(c.id)
+        }
     }
     if exclude_id > 0 {
-        let _ = h.touch(exclude_id, now_ms)
+        let idx = h.conn_index(exclude_id).to_u64()
+        let allowed = h.rate_consume_fanout(idx, now_ms, targets.len())
+        match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        let fresh = h.check_duplicate(
+            h.conns[idx].user.clone(), out.correlation_id,
+        )
+        match fresh { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        h.refresh(exclude_id, now_ms)
     }
-    .Ok(h.deliver(targets, out, now_ms))
+    let extra = Vec.new<str>()
+    let extra_seen = Map.new<str, bool>()
+    for snap in h.resume_sessions {
+        if snap.gone { continue }
+        if rt_elapsed(now_ms, snap.disconnected_at_ms)
+            > h.cfg.resume_grace_ms {
+            continue
+        }
+        if exclude_id > 0
+            && snap.user == h.conns[h.conn_index(exclude_id).to_u64()].user {
+            continue
+        }
+        if !extra_seen.contains(snap.user.clone()) {
+            extra_seen.insert(snap.user.clone(), true)
+            extra.push(snap.user.clone())
+        }
+    }
+    .Ok(h.deliver_extra(targets, extra, out, now_ms))
 }
 
 // Trusted server operation: room fan-out including every member.
@@ -1669,6 +3678,7 @@ pub fn Hub.broadcast_room(mut h: Hub, room: str, e: Envelope, now_ms: u64) -> Re
 // and the sender/timestamp are hub-stamped; exclude_id 0 is the
 // trusted server form.
 pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     if h.room_index(room) < 0 { return .Err("unknown room: ${room}") }
     let out = e.clone()
     if exclude_id > 0 {
@@ -1678,18 +3688,28 @@ pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Enve
             return .Err("sender is not a member of room: ${room}")
         }
         out = h.stamp_from(idx, e, now_ms)
+        // Room traffic is not topic traffic: a client-set topic
+        // would enrol that topic's resume-pending subscribers.
+        out.topic = ""
     }
     out.room = room.clone()
     let v = h.validate_envelope(out)
     match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
     let targets = Vec.new<u64>()
     for member in h.room_members(room) {
-        if member != exclude_id && h.is_connected(member) {
+        if member != 0 && member != exclude_id && h.is_connected(member) {
             targets.push(member)
         }
     }
     if exclude_id > 0 {
-        let _ = h.touch(exclude_id, now_ms)
+        let idx = h.conn_index(exclude_id).to_u64()
+        let allowed = h.rate_consume_fanout(idx, now_ms, targets.len())
+        match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        let fresh = h.check_duplicate(
+            h.conns[idx].user.clone(), out.correlation_id,
+        )
+        match fresh { .Ok(_) => {}, .Err(m) => return .Err(m) }
+        h.refresh(exclude_id, now_ms)
     }
     .Ok(h.deliver(targets, out, now_ms))
 }
@@ -1698,6 +3718,7 @@ pub fn Hub.broadcast_room_except(mut h: Hub, room: str, exclude_id: u64, e: Enve
 // set to the publish topic. Trusted server operation; client
 // publishes go through publish_from.
 pub fn Hub.publish(mut h: Hub, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     if !valid_topic(topic) { return .Err("invalid topic: ${topic}") }
     let out = e.clone()
     out.topic = topic.clone()
@@ -1714,6 +3735,7 @@ pub fn Hub.publish(mut h: Hub, topic: str, e: Envelope, now_ms: u64) -> Result<D
 // subscribed; use broadcast_room_except for the exclude-the-sender
 // chat pattern.
 pub fn Hub.publish_from(mut h: Hub, id: u64, topic: str, e: Envelope, now_ms: u64) -> Result<Delivery, str> {
+    let now_ms = h.guard_now(now_ms)
     if !valid_topic(topic) { return .Err("invalid topic: ${topic}") }
     let live = h.live_conn(id, now_ms)
     let idx = match live { .Ok(v) => v, .Err(m) => return .Err(m) }
@@ -1721,14 +3743,24 @@ pub fn Hub.publish_from(mut h: Hub, id: u64, topic: str, e: Envelope, now_ms: u6
         return .Err("not authorized to publish to topic: ${topic}")
     }
     let out = h.stamp_from(idx, e, now_ms)
-    let r = h.publish(topic, out, now_ms)
-    match r {
-        .Ok(d) => {
-            let _ = h.touch(id, now_ms)
-            .Ok(d)
-        },
-        .Err(m) => .Err(m),
-    }
+    // Topic traffic is not room traffic: a client-set room would
+    // enrol that room's resume-pending members as replay recipients
+    // and mislabel the envelope for live subscribers.
+    out.room = ""
+    out.topic = topic.clone()
+    // Validate before spending rate budget or burning the
+    // correlation id: an invalid envelope must not make the
+    // corrected retry a "duplicate".
+    let v = h.validate_envelope(out)
+    match v { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let targets = h.subscribers(topic)
+    let allowed = h.rate_consume_fanout(idx, now_ms, targets.len())
+    match allowed { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let fresh = h.check_duplicate(h.conns[idx].user.clone(), out.correlation_id)
+    match fresh { .Ok(_) => {}, .Err(m) => return .Err(m) }
+    let d = h.deliver(targets, out, now_ms)
+    h.refresh(id, now_ms)
+    .Ok(d)
 }
 
 // ---------- outbox draining (transport side) ----------
@@ -1746,10 +3778,21 @@ pub fn Hub.outbox_bytes(h: Hub, id: u64) -> u64 {
 }
 
 // Take up to `max` queued envelopes (0 = all) in FIFO order for the
-// caller to write to the transport.
-pub fn Hub.drain(mut h: Hub, id: u64, max: u64) -> Vec<Envelope> {
+// caller to write to the transport. Empty polls are charged to the
+// ack/drain abuse bucket (see ack_rate_available): a client-driven
+// pull loop cannot spin the hub for free, while a drain that
+// actually retires envelopes is never throttled.
+pub fn Hub.drain(mut h: Hub, id: u64, max: u64, now_ms: u64) -> Vec<Envelope> {
+    let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return Vec.new<Envelope>() }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) {
+        return Vec.new<Envelope>()
+    }
+    if h.conns[idx.to_u64()].outbox.is_empty() {
+        h.ack_rate_charge(idx.to_u64(), now_ms)
+        return Vec.new<Envelope>()
+    }
     let c = h.conns[idx.to_u64()].clone()
     let n = c.outbox.len()
     if max > 0 && max < n { n = max }
@@ -1761,6 +3804,7 @@ pub fn Hub.drain(mut h: Hub, id: u64, max: u64) -> Vec<Envelope> {
     c.outbox = c.outbox.slice(n, c.outbox.len())
     c.outbox_bytes = c.outbox_bytes - bytes
     h.conns[idx.to_u64()] = c
+    h.queued_bytes_total = h.queued_bytes_total - bytes
     out
 }
 
@@ -1778,8 +3822,189 @@ pub fn Hub.clear_outbox(mut h: Hub, id: u64) -> u64 {
     if idx < 0 { return 0 }
     let c = h.conns[idx.to_u64()].clone()
     let n = c.outbox.len()
+    h.queued_bytes_total = h.queued_bytes_total - c.outbox_bytes
     c.outbox = Vec.new<Envelope>()
     c.outbox_bytes = 0
+    h.conns[idx.to_u64()] = c
+    n
+}
+
+// ---------- ack-tracked delivery ----------
+//
+// drain() is destructive: once taken, a failed socket write loses
+// the envelope (at-most-once). The ack path instead moves envelopes
+// into a bounded inflight window; they leave hub memory only on ack.
+// On write failure, nack/requeue puts them back at the head of the
+// outbox in order; on disconnect they ride the resume snapshot.
+
+pub fn Hub.inflight_len(h: Hub, id: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    h.conns[idx.to_u64()].inflight.len()
+}
+
+pub fn Hub.inflight_bytes(h: Hub, id: u64) -> u64 {
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    h.conns[idx.to_u64()].inflight_bytes
+}
+
+// Move up to `max` queued envelopes (0 = all the window allows) into
+// inflight and return them for the caller to write. The window is
+// capped by inflight_max_messages: a transport that never acks stops
+// receiving new envelopes instead of accumulating unbounded state.
+pub fn Hub.take_for_delivery(mut h: Hub, id: u64, max: u64, now_ms: u64) -> Vec<Envelope> {
+    let now_ms = h.guard_now(now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return Vec.new<Envelope>() }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) {
+        return Vec.new<Envelope>()
+    }
+    let c = h.conns[idx.to_u64()].clone()
+    if c.closed || c.outbox.is_empty()
+        || c.inflight.len() >= h.cfg.inflight_max_messages {
+        // No-op poll (closed, nothing queued, or window full):
+        // charged like an empty drain.
+        h.ack_rate_charge(idx.to_u64(), now_ms)
+        return Vec.new<Envelope>()
+    }
+    let room = h.cfg.inflight_max_messages - c.inflight.len()
+    let n = c.outbox.len()
+    if n > room { n = room }
+    if max > 0 && max < n { n = max }
+    let out = c.outbox.slice(0, n)
+    let bytes: u64 = 0
+    for e in out { bytes = bytes + envelope_size(e) }
+    c.outbox = c.outbox.slice(n, c.outbox.len())
+    c.outbox_bytes = c.outbox_bytes - bytes
+    for e in out { c.inflight.push(e.clone()) }
+    c.inflight_bytes = c.inflight_bytes + bytes
+    h.conns[idx.to_u64()] = c
+    out
+}
+
+// Acknowledge one inflight envelope by id (written to the transport,
+// or acked by the client). False when the id is not inflight — a
+// duplicate or forged ack changes nothing and is charged to the
+// ack/drain abuse bucket, so a forged-ack flood (each attempt scans
+// the inflight window) is rate-bounded; successful acks are not
+// charged. A cursor above last_envelope_id() can never match and
+// counts as forged.
+pub fn Hub.ack(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) { return false }
+    let c = h.conns[idx.to_u64()].clone()
+    let kept = Vec.new<Envelope>()
+    let found = false
+    for e in c.inflight {
+        if e.id == envelope_id && !found {
+            found = true
+            c.inflight_bytes = c.inflight_bytes - envelope_size(e)
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if !found {
+        h.ack_rate_charge(idx.to_u64(), now_ms)
+        return false
+    }
+    let before = h.conns[idx.to_u64()].inflight_bytes
+    h.queued_bytes_total = h.queued_bytes_total
+        - (before - c.inflight_bytes)
+    c.inflight = kept
+    h.conns[idx.to_u64()] = c
+    h.acked_total = h.acked_total + 1
+    true
+}
+
+// Cumulative ack: drop every inflight envelope with id <= the given
+// one. Returns how many were acked. Acking nothing (stale or forged
+// cursor) is charged like a forged ack; prefer this batched form
+// over per-envelope acks from clients. Never feed it an unvalidated
+// client cursor above last_envelope_id(): that would clear the
+// whole window (see sse_last_event_id_bounded).
+pub fn Hub.ack_through(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) { return 0 }
+    let c = h.conns[idx.to_u64()].clone()
+    let kept = Vec.new<Envelope>()
+    let acked: u64 = 0
+    for e in c.inflight {
+        if e.id <= envelope_id {
+            acked = acked + 1
+            c.inflight_bytes = c.inflight_bytes - envelope_size(e)
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    let before = h.conns[idx.to_u64()].inflight_bytes
+    h.queued_bytes_total = h.queued_bytes_total
+        - (before - c.inflight_bytes)
+    c.inflight = kept
+    h.conns[idx.to_u64()] = c
+    if acked == 0 { h.ack_rate_charge(idx.to_u64(), now_ms) }
+    h.acked_total = h.acked_total + acked
+    acked
+}
+
+// Negative ack: one inflight envelope failed to write; put it back
+// at the head of the outbox for redelivery. False when not inflight.
+// Always charged to the ack/drain bucket, success included: a
+// take/nack cycle on the same envelope is otherwise unbounded work
+// a client can drive, while legitimate write failures are rare.
+// The queued+inflight cap invariant guarantees the restored
+// envelope cannot push the outbox past its caps.
+pub fn Hub.nack(mut h: Hub, id: u64, envelope_id: u64, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return false }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) { return false }
+    h.ack_rate_charge(idx.to_u64(), now_ms)
+    let c = h.conns[idx.to_u64()].clone()
+    let kept = Vec.new<Envelope>()
+    let failed = Vec.new<Envelope>()
+    for e in c.inflight {
+        if e.id == envelope_id && failed.is_empty() {
+            failed.push(e.clone())
+            c.inflight_bytes = c.inflight_bytes - envelope_size(e)
+            c.outbox_bytes = c.outbox_bytes + envelope_size(e)
+        } else {
+            kept.push(e.clone())
+        }
+    }
+    if failed.is_empty() { return false }
+    c.inflight = kept
+    let restored = failed.clone()
+    for e in c.outbox { restored.push(e.clone()) }
+    c.outbox = restored
+    h.conns[idx.to_u64()] = c
+    true
+}
+
+// Requeue the whole inflight window at the head of the outbox, in
+// order (transport write failed wholesale). Returns the count.
+// Always charged like nack (take/requeue cycling is unbounded
+// otherwise); the cap invariant keeps the restored outbox within
+// its message/byte caps.
+pub fn Hub.requeue_inflight(mut h: Hub, id: u64, now_ms: u64) -> u64 {
+    let now_ms = h.guard_now(now_ms)
+    let idx = h.conn_index(id)
+    if idx < 0 { return 0 }
+    if !h.ack_rate_available(idx.to_u64(), now_ms) { return 0 }
+    h.ack_rate_charge(idx.to_u64(), now_ms)
+    let c = h.conns[idx.to_u64()].clone()
+    let n = c.inflight.len()
+    if n == 0 { return 0 }
+    let restored = c.inflight.clone()
+    for e in c.outbox { restored.push(e.clone()) }
+    c.outbox = restored
+    c.outbox_bytes = c.outbox_bytes + c.inflight_bytes
+    c.inflight = Vec.new<Envelope>()
+    c.inflight_bytes = 0
     h.conns[idx.to_u64()] = c
     n
 }
@@ -1790,9 +4015,12 @@ pub fn Hub.clear_outbox(mut h: Hub, id: u64) -> u64 {
 // is also at least an interval old: the caller sends each a ping (or a
 // WebSocket ping frame) and calls mark_ping_sent.
 pub fn Hub.due_pings(h: Hub, now_ms: u64) -> Vec<u64> {
+    // Read-only: clamp against the high-water mark without advancing
+    // it, so a regressed clock cannot hide due pings.
+    let now_ms = if now_ms < h.last_now_ms { h.last_now_ms } else { now_ms }
     let out = Vec.new<u64>()
     for c in h.conns {
-        if c.closed { continue }
+        if c.forgotten || c.closed { continue }
         if rt_elapsed(now_ms, c.last_seen_ms) >= h.cfg.heartbeat_interval_ms
             && rt_elapsed(now_ms, c.last_ping_ms) >= h.cfg.heartbeat_interval_ms {
             out.push(c.id)
@@ -1802,11 +4030,12 @@ pub fn Hub.due_pings(h: Hub, now_ms: u64) -> Vec<u64> {
 }
 
 pub fn Hub.mark_ping_sent(mut h: Hub, id: u64, now_ms: u64) -> bool {
+    let now_ms = h.guard_now(now_ms)
     let idx = h.conn_index(id)
     if idx < 0 { return false }
     let c = h.conns[idx.to_u64()].clone()
     if c.closed { return false }
-    c.last_ping_ms = now_ms
+    if now_ms > c.last_ping_ms { c.last_ping_ms = now_ms }
     h.conns[idx.to_u64()] = c
     true
 }
@@ -1826,10 +4055,11 @@ pub fn Hub.heartbeat_deadline(h: Hub, id: u64) -> Option<u64> {
 // forgotten. Returns the expired ids for the caller to close on its
 // transport.
 pub fn Hub.sweep(mut h: Hub, now_ms: u64) -> Vec<u64> {
+    let now_ms = h.guard_now(now_ms)
     let expired = Vec.new<u64>()
     let reasons = Vec.new<str>()
     for c in h.conns {
-        if c.closed { continue }
+        if c.forgotten || c.closed { continue }
         if h.is_revoked(c.session_id) {
             expired.push(c.id)
             reasons.push("revoked")
@@ -1848,42 +4078,95 @@ pub fn Hub.sweep(mut h: Hub, now_ms: u64) -> Vec<u64> {
         let idx = h.conn_index(id)
         if idx < 0 { continue }
         let user = h.conns[idx.to_u64()].user.clone()
+        h.snapshot_resume(h.conns[idx.to_u64()].clone(), now_ms)
         h.strip_rooms(id, now_ms)
         h.emit("expired", id, user, "", reason, now_ms)
-        let out = Vec.new<ConnState>()
-        for x in h.conns {
-            if x.id != id { out.push(x.clone()) }
-        }
-        h.conns = out
+        let at = h.conn_index(id)
+        if at >= 0 { h.forget_conn(at.to_u64()) }
         h.expired_total = h.expired_total + 1
     }
+    let _ = h.prune_closed(now_ms)
+    let _ = h.prune_revoked_sessions(now_ms)
+    let _ = h.prune_resume_sessions(now_ms)
     expired
+}
+
+// Forget hub-closed slow-consumer records older than the heartbeat
+// timeout (the caller had that long to close the transport and call
+// disconnect). Returns the pruned ids. Together with counting closed
+// records against max_connections, this bounds cut-off churn.
+pub fn Hub.prune_closed(mut h: Hub, now_ms: u64) -> Vec<u64> {
+    let now_ms = h.guard_now(now_ms)
+    let pruned = Vec.new<u64>()
+    for c in h.conns {
+        if !c.forgotten && c.closed
+            && rt_elapsed(now_ms, c.closed_at_ms) > h.cfg.heartbeat_timeout_ms {
+            pruned.push(c.id)
+        }
+    }
+    for id in pruned {
+        let idx = h.conn_index(id)
+        if idx >= 0 { h.forget_conn(idx.to_u64()) }
+    }
+    pruned
 }
 
 // ---------- events & stats ----------
 
 // Take up to `max` pending presence events (0 = all), oldest first.
 pub fn Hub.drain_events(mut h: Hub, max: u64) -> Vec<PresenceEvent> {
-    let n = h.events.len()
+    let n = h.events.len() - h.events_head
     if max > 0 && max < n { n = max }
-    let out = h.events.slice(0, n)
-    h.events = h.events.slice(n, h.events.len())
+    let out = h.events.slice(h.events_head, h.events_head + n)
+    for e in out {
+        h.events_bytes = h.events_bytes - rt_event_bytes(e)
+    }
+    h.events_head = h.events_head + n
+    if h.events_head >= h.events.len() {
+        h.events = Vec.new<PresenceEvent>()
+        h.events_head = 0
+    } else if h.events_head >= 1024
+        && h.events_head * 2 >= h.events.len() {
+        h.events = h.events.slice(h.events_head, h.events.len())
+        h.events_head = 0
+    }
     out
 }
 
+pub fn Hub.peek_events(h: Hub, max: u64) -> Vec<PresenceEvent> {
+    let n = h.events.len() - h.events_head
+    if max > 0 && max < n { n = max }
+    h.events.slice(h.events_head, h.events_head + n)
+}
+
 pub fn Hub.pending_events(h: Hub) -> u64 {
-    h.events.len()
+    h.events.len() - h.events_head
+}
+
+// Presence events dropped at the queue cap so far. Any increase
+// means delta consumers missed events: re-snapshot presence.
+pub fn Hub.events_dropped(h: Hub) -> u64 {
+    h.events_dropped_total
 }
 
 pub fn Hub.stats(h: Hub) -> HubStats {
     HubStats {
         connections: h.open_count(),
-        rooms: h.room_list.len(),
+        rooms: h.room_count_n,
         sends: h.sends,
         queued_total: h.queued_total,
         dropped_total: h.dropped_total,
         coalesced_total: h.coalesced_total,
         disconnected_total: h.disconnected_total,
         expired_total: h.expired_total,
+        events_dropped_total: h.events_dropped_total,
+        rate_limited_total: h.rate_limited_total,
+        acked_total: h.acked_total,
+        resumed_total: h.resumed_total,
+        revoked_pruned_total: h.revoked_pruned_total,
+        pending_events: h.pending_events(),
+        queued_bytes: h.queued_bytes_total,
+        revoked_sessions: h.revoked_count(),
+        resume_sessions: h.resume_live,
     }
 }

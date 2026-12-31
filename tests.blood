@@ -171,14 +171,14 @@ test "broadcast except drain peek and clear" {
     assert peeked.len() == 1 && peeked[0].payload == "hi"
     assert peeked[0].ts_ms == 1000
     assert hub.outbox_len(b) == 1
-    let drained = hub.drain(b, 0)
+    let drained = hub.drain(b, 0, 0)
     assert drained.len() == 1 && hub.outbox_len(b) == 0
     assert hub.outbox_bytes(b) == 0
     assert hub.clear_outbox(c) == 1
     assert hub.clear_outbox(c) == 0
     let all = t_delivery(hub.broadcast(envelope("notice", "all"), 1001))
     assert all.targeted == 3
-    assert hub.drain(a, 1).len() == 1
+    assert hub.drain(a, 1, 0).len() == 1
 }
 
 test "room broadcast sets room sequence and excludes sender" {
@@ -191,7 +191,7 @@ test "room broadcast sets room sequence and excludes sender" {
     let d2 = t_delivery(hub.broadcast_room("r", envelope("chat.message", "two"), 11))
     assert d1.targeted == 1 && d2.targeted == 2
     assert d2.envelope_id == d1.envelope_id + 1
-    let got = hub.drain(b, 0)
+    let got = hub.drain(b, 0, 0)
     assert got.len() == 2
     assert got[0].room == "r" && got[0].payload == "one"
     assert got[1].id == got[0].id + 1
@@ -263,7 +263,7 @@ test "publish and publish from fill sender" {
     let _ = hub.subscribe(b, "news.tech", 0)
     let d = t_delivery(hub.publish_from(a, "news.tech", envelope("story", "s1"), 50))
     assert d.targeted == 2
-    let got = hub.drain(b, 0)
+    let got = hub.drain(b, 0, 0)
     assert got[0].topic == "news.tech"
     assert got[0].from_connection == a
     assert got[0].from_user == "ana"
@@ -333,7 +333,7 @@ test "backpressure drop oldest evicts head" {
     let _ = hub.send_to(a, envelope("m", "2"), 0)
     let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
     assert d.queued == 1 && d.dropped == 1
-    let got = hub.drain(a, 0)
+    let got = hub.drain(a, 0, 0)
     assert got.len() == 2
     assert got[0].payload == "2" && got[1].payload == "3"
 }
@@ -345,7 +345,7 @@ test "backpressure drop newest keeps head" {
     let _ = hub.send_to(a, envelope("m", "2"), 0)
     let d = t_delivery(hub.send_to(a, envelope("m", "3"), 0))
     assert d.queued == 0 && d.dropped == 1
-    let got = hub.drain(a, 0)
+    let got = hub.drain(a, 0, 0)
     assert got[0].payload == "1" && got[1].payload == "2"
 }
 
@@ -372,7 +372,7 @@ test "backpressure disconnect cuts off slow consumer" {
     let _ = hub.join(fast, "r", 0)
     let _ = hub.drain_events(0)
     let _ = hub.broadcast_room("r", envelope("m", "1"), 0)
-    let _ = hub.drain(fast, 0)
+    let _ = hub.drain(fast, 0, 0)
     let d = t_delivery(hub.broadcast_room("r", envelope("m", "2"), 1))
     assert d.disconnected.len() == 1 && d.disconnected[0] == slow
     assert d.queued == 1
@@ -456,10 +456,31 @@ test "config normalization and name parsers" {
         heartbeat_interval_ms: 5000,
         heartbeat_timeout_ms: 1000,
         policy: .DropNewest,
+        max_events: 0,
+        max_event_bytes: 0,
+        max_connections_per_user: 0,
+        max_rooms_per_connection: 0,
+        client_rate_per_sec: 0,
+        client_rate_burst: 0,
+        global_outbox_max_bytes: 0,
+        inflight_max_messages: 0,
+        replay_max_messages: 0,
+        replay_max_bytes: 0,
+        resume_grace_ms: 0,
+        max_resume_sessions: 0,
+        revoked_session_ttl_ms: 0,
+        max_revoked_sessions: 0,
+        connect_rate_per_sec: 0,
+        connect_rate_burst: 0,
+        max_connections_per_tenant: 0,
+        require_tenant_scoped_principals: false,
     }
     let hub = Hub.with_config(cfg)
     let effective = hub.config()
     assert effective.outbox_max_messages == 256
+    assert effective.connect_rate_per_sec == 10
+    assert effective.connect_rate_burst == 20
+    assert effective.max_connections_per_tenant == 0
     assert effective.max_payload_bytes == 65536
     assert effective.heartbeat_timeout_ms == 5000
     assert policy_name(.CoalesceLatest) == "coalesce_latest"
@@ -564,7 +585,7 @@ test "auth publish scope and forged sender stamped over" {
     if forged_r is .Ok(forged) {
         let d = t_delivery(hub.publish_from(a, "acme.news", forged, 5000))
         assert d.targeted == 1
-        let got = hub.drain(b, 0)
+        let got = hub.drain(b, 0, 0)
         assert got.len() == 1
         assert got[0].from_user == "ana"
         assert got[0].from_connection == a
@@ -590,7 +611,7 @@ test "auth room broadcast requires membership and stamps sender" {
     forged.ts_ms = 1
     let d = t_delivery(hub.broadcast_room_except("chat:42", a, forged, 9000))
     assert d.targeted == 1
-    let got = hub.drain(b, 0)
+    let got = hub.drain(b, 0, 0)
     assert got[0].from_user == "ana"
     assert got[0].from_connection == a
     assert got[0].ts_ms == 9000
@@ -603,7 +624,7 @@ test "auth room broadcast requires membership and stamps sender" {
     let dm = envelope("dm", "hai")
     dm.from_user = "admin"
     assert hub.send_to_from(quiet, b, dm, 11) is .Ok(_)
-    let inbox = hub.drain(b, 0)
+    let inbox = hub.drain(b, 0, 0)
     assert inbox.len() == 1 && inbox[0].from_user == "dodi"
 }
 
@@ -613,8 +634,8 @@ test "auth expired principal refused at connect and mid-session" {
         principal_with_scopes(principal("ana", "sess-a"), ["join:*", "publish:#"]),
         1000,
     )
-    assert hub.connect(expired, 1000) is .Err(_)
-    assert hub.connect(expired, 5000) is .Err(_)
+    // Monotonic time (the clock guard clamps regressions): connect
+    // while the credential is still valid, then watch it die.
     let a = t_id(hub.connect(expired, 500))
     assert a > 0
     assert t_bool(hub.join(a, "lobby", 999))
@@ -632,6 +653,9 @@ test "auth expired principal refused at connect and mid-session" {
         if e.kind == "expired" { kinds.push(e.status.clone()) }
     }
     assert kinds.len() == 1 && kinds[0] == "auth_expired"
+    // And an already-expired principal cannot connect at all.
+    assert hub.connect(expired, 1000) is .Err(_)
+    assert hub.connect(expired, 5000) is .Err(_)
 }
 
 test "auth revoked session cut and cannot reconnect" {
@@ -688,4 +712,852 @@ test "auth malformed principal and scopes fail closed" {
         assert v.session_id == "sess-a"
         assert v.scopes.len() == 1
     }
+}
+
+test "events queue is capped by count and bytes with seq gaps" {
+    let cfg = default_config()
+    cfg.max_events = 4
+    let hub = Hub.with_config(cfg)
+    let i: u64 = 0
+    loop {
+        if i >= 10 { break }
+        let id = t_id(hub.connect(t_principal("u${i}"), i))
+        assert hub.disconnect(id, i, "bye")
+        i = i + 1
+    }
+    assert hub.pending_events() == 4
+    assert hub.events_dropped() == 16
+    let events = hub.drain_events(0)
+    assert events.len() == 4
+    // Seq starts at 1 and the retained tail shows the gap.
+    assert events[0].seq == 17
+    assert events[3].seq == 20
+    assert hub.pending_events() == 0
+    // Byte cap: tiny budget keeps only what fits.
+    let cfg2 = default_config()
+    cfg2.max_event_bytes = 200
+    let hub2 = Hub.with_config(cfg2)
+    let a = t_id(hub2.connect(t_principal("ana"), 0))
+    let _ = hub2.join(a, "room-with-a-long-name", 0)
+    assert hub2.pending_events() <= 2
+    assert hub2.events_dropped() >= 1
+}
+
+test "closed records count toward limit and are pruned by sweep" {
+    let cfg = t_small_config(.Disconnect, 1, 100000)
+    cfg.max_connections = 1
+    cfg.heartbeat_interval_ms = 1000
+    cfg.heartbeat_timeout_ms = 2000
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let d = t_delivery(hub.send_to(a, envelope("m", "two"), 0))
+    assert d.disconnected.len() == 1
+    assert !hub.is_connected(a)
+    // The closed record still occupies the only slot.
+    assert hub.connect(t_principal("budi"), 100) is .Err(_)
+    // Sweep before the grace deadline keeps it; after, prunes it.
+    let _ = hub.sweep(1500)
+    assert hub.connect(t_principal("budi"), 1500) is .Err(_)
+    let _ = hub.sweep(2001)
+    assert t_id(hub.connect(t_principal("budi"), 2001)) > 0
+}
+
+test "ephemeral rooms are garbage collected persistent rooms survive" {
+    let cfg = default_config()
+    cfg.max_rooms = 2
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    // Churn through more auto-created rooms than max_rooms allows at
+    // once: each empties and is collected, so joins keep succeeding.
+    let i: u64 = 0
+    loop {
+        if i >= 10 { break }
+        assert t_bool(hub.join(a, "churn-${i}", i))
+        assert hub.leave(a, "churn-${i}", i)
+        i = i + 1
+    }
+    assert hub.room_count() == 0
+    // Explicitly created rooms persist while empty.
+    assert t_bool(hub.create_room("lobby", 0, 100))
+    assert t_bool(hub.join(a, "lobby", 100))
+    assert hub.leave(a, "lobby", 101)
+    assert hub.room_count() == 1
+    assert hub.room("lobby") is .Some(_)
+    // Disconnect also collects ephemeral rooms.
+    assert t_bool(hub.join(a, "temp", 102))
+    assert hub.disconnect(a, 103, "bye")
+    assert hub.room("temp") is .None
+    assert hub.room("lobby") is .Some(_)
+}
+
+test "per user and per connection caps are enforced" {
+    let cfg = default_config()
+    cfg.max_connections_per_user = 2
+    cfg.max_rooms_per_connection = 1
+    let hub = Hub.with_config(cfg)
+    let a1 = t_id(hub.connect(t_principal("ana"), 0))
+    let _a2 = t_id(hub.connect(t_principal("ana"), 0))
+    assert hub.connect(t_principal("ana"), 0) is .Err(_)
+    assert hub.connect(t_principal("budi"), 0) is .Ok(_)
+    assert t_bool(hub.join(a1, "one", 0))
+    assert hub.join(a1, "two", 0) is .Err(_)
+}
+
+test "rate limit bounds client flood and refills over time" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 3
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.subscribe(b, "news.#", 0)
+    assert hub.publish_from(a, "news.x", envelope("m", "1"), 0) is .Ok(_)
+    assert hub.publish_from(a, "news.x", envelope("m", "2"), 0) is .Ok(_)
+    assert hub.publish_from(a, "news.x", envelope("m", "3"), 0) is .Ok(_)
+    // Burst exhausted: flood is refused, nothing more is delivered.
+    assert hub.publish_from(a, "news.x", envelope("m", "4"), 0) is .Err(_)
+    assert hub.publish_from(a, "news.x", envelope("m", "5"), 0) is .Err(_)
+    assert hub.outbox_len(b) == 3
+    assert hub.stats().rate_limited_total == 2
+    // Another connection is unaffected.
+    assert hub.publish_from(b, "news.x", envelope("m", "hi"), 0) is .Ok(_)
+    // After one second exactly one token has refilled.
+    assert hub.publish_from(a, "news.x", envelope("m", "6"), 1000) is .Ok(_)
+    assert hub.publish_from(a, "news.x", envelope("m", "7"), 1000) is .Err(_)
+    // Touch (ping) flood is bounded too and does not refresh.
+    let cfg2 = default_config()
+    cfg2.client_rate_burst = 2
+    cfg2.client_rate_per_sec = 1
+    let hub2 = Hub.with_config(cfg2)
+    let c = t_id(hub2.connect(t_principal("citra"), 0))
+    assert hub2.touch(c, 0)
+    assert hub2.touch(c, 0)
+    assert !hub2.touch(c, 0)
+}
+
+test "ack window nack redelivery and forged acks" {
+    let cfg = default_config()
+    cfg.inflight_max_messages = 2
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.send_to(a, envelope("m", "one"), 0)
+    let _ = hub.send_to(a, envelope("m", "two"), 0)
+    let _ = hub.send_to(a, envelope("m", "three"), 0)
+    let taken = hub.take_for_delivery(a, 0, 0)
+    assert taken.len() == 2
+    assert hub.inflight_len(a) == 2
+    assert hub.outbox_len(a) == 1
+    // Window full: nothing more is handed out until ack.
+    assert hub.take_for_delivery(a, 0, 0).len() == 0
+    // Forged/unknown ack changes nothing.
+    assert !hub.ack(a, 9999, 0)
+    assert hub.inflight_len(a) == 2
+    // Write failure: nack returns it to the head, order preserved.
+    assert hub.nack(a, taken[0].id, 0)
+    assert hub.inflight_len(a) == 1
+    let again = hub.take_for_delivery(a, 1, 0)
+    assert again.len() == 1 && again[0].payload == "one"
+    // Ack frees the window; cumulative ack clears the rest.
+    assert hub.ack(a, again[0].id, 0)
+    assert !hub.ack(a, again[0].id, 0)
+    assert hub.ack_through(a, taken[1].id, 0) == 1
+    assert hub.inflight_len(a) == 0
+    let last = hub.take_for_delivery(a, 0, 0)
+    assert last.len() == 1 && last[0].payload == "three"
+    assert hub.requeue_inflight(a, 0) == 1
+    assert hub.outbox_len(a) == 1
+    assert hub.stats().acked_total == 2
+}
+
+test "coalesce respects stream identity" {
+    let cfg = t_small_config(.CoalesceLatest, 1, 100000)
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.send_to(a, envelope_with_stream(
+        envelope("typing", "x"), "src-1",
+    ), 0)
+    // A different server stream must not overwrite the queued one.
+    let d = t_delivery(hub.send_to(a, envelope_with_stream(
+        envelope("typing", "y"), "src-2",
+    ), 0))
+    assert d.coalesced == 0 && d.dropped == 1
+    // The same stream coalesces.
+    let d2 = t_delivery(hub.send_to(a, envelope_with_stream(
+        envelope("typing", "z"), "src-1",
+    ), 0))
+    assert d2.coalesced == 1
+    let got = hub.drain(a, 0, 0)
+    assert got.len() == 1 && got[0].payload == "z"
+    assert got[0].stream_id == "src-1"
+}
+
+test "global outbox budget bounds total queued bytes" {
+    let probe = envelope("m", t_repeat("x", 100))
+    let size = envelope_size(probe)
+    let cfg = default_config()
+    cfg.global_outbox_max_bytes = size * 2
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    assert t_delivery(hub.send_to(a, probe, 0)).queued == 1
+    assert t_delivery(hub.send_to(b, probe, 0)).queued == 1
+    // Per-connection caps have room, the global budget does not.
+    let d = t_delivery(hub.send_to(a, probe, 0))
+    assert d.queued == 0 && d.dropped == 1
+    assert hub.stats().queued_bytes == size * 2
+    // Draining frees budget.
+    let _ = hub.drain(a, 0, 0)
+    assert t_delivery(hub.send_to(a, probe, 0)).queued == 1
+}
+
+test "duplicate client correlation id is refused" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let b = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.subscribe(b, "news.#", 0)
+    let msg = envelope_with_correlation(envelope("m", "hi"), "msg-1")
+    assert hub.publish_from(a, "news.x", msg, 0) is .Ok(_)
+    // Retry with the same client message id: refused, not redelivered.
+    assert hub.publish_from(a, "news.x", msg, 0) is .Err(_)
+    assert hub.outbox_len(b) == 1
+    // The same id from another user is a different message.
+    assert hub.publish_from(b, "news.x", msg, 0) is .Ok(_)
+    // Oversized correlation ids are refused outright.
+    let big = envelope_with_correlation(
+        envelope("m", "hi"), t_repeat("c", 129),
+    )
+    assert hub.publish_from(a, "news.x", big, 0) is .Err(_)
+}
+
+test "presence is scoped to the room and offline is not online" {
+    let hub = Hub.new()
+    let phone = t_id(hub.connect(t_principal("ana"), 0))
+    let laptop = t_id(hub.connect(t_principal("ana"), 0))
+    let budi = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.join(phone, "public", 0)
+    let _ = hub.join(laptop, "private", 0)
+    let _ = hub.join(budi, "public", 0)
+    let snap = hub.presence("public")
+    assert snap.len() == 2
+    for p in snap {
+        if p.user == "ana" {
+            // No leak of the private room, the laptop device, or any
+            // connection id / device count.
+            assert p.rooms.len() == 1 && p.rooms[0] == "public"
+            assert p.connections.is_empty()
+            assert p.seq > 0
+        }
+    }
+    // Offline status removes the user from online views.
+    assert t_bool(hub.set_status(budi, .Offline, 10))
+    assert !hub.is_online("budi")
+    assert hub.online_users("public").len() == 1
+    assert hub.is_online("ana")
+}
+
+test "resume restores rooms and replays missed messages once" {
+    let hub = Hub.new()
+    let ana = t_id(hub.connect(t_principal("ana"), 0))
+    let budi = t_id(hub.connect(t_principal("budi"), 0))
+    let _ = hub.join(ana, "chat:42", 0)
+    let _ = hub.join(budi, "chat:42", 0)
+    let _ = hub.subscribe(ana, "news.#", 0)
+    let d1 = t_delivery(hub.broadcast_room_except(
+        "chat:42", budi, envelope("chat.message", "before"), 10,
+    ))
+    let taken = hub.take_for_delivery(ana, 0, 0)
+    assert taken.len() == 1
+    assert hub.ack(ana, taken[0].id, 0)
+    let token_r = hub.issue_resume_token(ana, "0123456789abcdef-entropy", 10)
+    assert token_r is .Ok(_)
+    let token = match token_r { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana, 20, "network drop")
+    assert hub.resume_pending("ana")
+    // Ana reads Away during the grace window, not offline/online flap.
+    assert !hub.is_online("ana")
+    let away = hub.presence_of("ana")
+    if away is .Some(v) { assert v.status is .Away }
+    // Missed while away: room message, topic publish, direct message.
+    let _ = hub.broadcast_room_except(
+        "chat:42", budi, envelope("chat.message", "missed-room"), 30,
+    )
+    let _ = hub.publish("news.tech", envelope("news", "missed-topic"), 31)
+    let _ = hub.send_to_user("ana", envelope("dm", "missed-dm"), 32)
+    let resumed_r = hub.resume(
+        t_principal("ana"), token, d1.envelope_id,
+        "fedcba9876543210-entropy", 40,
+    )
+    assert resumed_r is .Ok(_)
+    if resumed_r is .Ok(resumed) {
+        assert !resumed.resync_required
+        assert resumed.rooms_restored == 1
+        assert resumed.subscriptions_restored == 1
+        assert resumed.replay.len() == 3
+        assert resumed.replay[0].payload == "missed-room"
+        assert resumed.replay[1].payload == "missed-topic"
+        assert resumed.replay[2].payload == "missed-dm"
+        assert hub.is_member(resumed.connection_id, "chat:42")
+        // Replay sits in the outbox for ack-tracked delivery.
+        assert hub.outbox_len(resumed.connection_id) == 3
+        assert resumed.resume_token != token
+    }
+    // The old token is single-use: replaying it fails.
+    assert hub.resume(
+        t_principal("ana"), token, d1.envelope_id,
+        "fedcba9876543210-entropy", 50,
+    ) is .Err(_)
+    assert hub.stats().resumed_total == 1
+}
+
+test "resume refuses wrong principal expired grace and revoked" {
+    let cfg = default_config()
+    cfg.resume_grace_ms = 1000
+    let hub = Hub.with_config(cfg)
+    let ana = t_id(hub.connect(t_principal("ana"), 0))
+    // Short entropy is refused.
+    assert hub.issue_resume_token(ana, "short", 0) is .Err(_)
+    let token_r = hub.issue_resume_token(ana, "0123456789abcdef-entropy", 0)
+    let token = match token_r { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana, 100, "drop")
+    // Another user presenting Ana's token is refused.
+    assert hub.resume(
+        t_principal("budi"), token, 0, "0123456789abcdef-entropy", 200,
+    ) is .Err(_)
+    // Same user, different session is refused.
+    assert hub.resume(
+        principal_with_scopes(
+            principal("ana", "sess-other"), ["join:*", "subscribe:#"],
+        ),
+        token, 0, "0123456789abcdef-entropy", 200,
+    ) is .Err(_)
+    // Past the grace window the snapshot is gone.
+    assert hub.resume(
+        t_principal("ana"), token, 0, "0123456789abcdef-entropy", 1101,
+    ) is .Err(_)
+    // Revocation kills resume even inside the grace window.
+    let ana2 = t_id(hub.connect(t_principal("ana"), 2000))
+    let token2_r = hub.issue_resume_token(ana2, "0123456789abcdef-entropy", 2000)
+    let token2 = match token2_r { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana2, 2100, "drop")
+    assert hub.revoke_session("sess-ana", 2200) == 0
+    assert hub.resume(
+        t_principal("ana"), token2, 0, "0123456789abcdef-entropy", 2300,
+    ) is .Err(_)
+    // No token was ever issued: disconnect is final.
+    let citra = t_id(hub.connect(t_principal("citra"), 3000))
+    assert hub.disconnect(citra, 3100, "bye")
+    assert !hub.resume_pending("citra")
+}
+
+test "resume signals resync when the gap exceeds the replay buffer" {
+    let cfg = default_config()
+    cfg.replay_max_messages = 2
+    let hub = Hub.with_config(cfg)
+    let ana = t_id(hub.connect(t_principal("ana"), 0))
+    let token_r = hub.issue_resume_token(ana, "0123456789abcdef-entropy", 0)
+    let token = match token_r { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana, 10, "drop")
+    let i: u64 = 0
+    loop {
+        if i >= 5 { break }
+        let _ = hub.send_to_user("ana", envelope("dm", "m${i}"), 20 + i)
+        i = i + 1
+    }
+    let resumed_r = hub.resume(
+        t_principal("ana"), token, 0, "0123456789abcdef-entropy", 100,
+    )
+    assert resumed_r is .Ok(_)
+    if resumed_r is .Ok(resumed) {
+        assert resumed.resync_required
+        assert resumed.replay.len() == 2
+    }
+}
+
+test "revoked sessions are pruned by ttl and capped" {
+    let cfg = default_config()
+    cfg.revoked_session_ttl_ms = 1000
+    cfg.max_revoked_sessions = 2
+    let hub = Hub.with_config(cfg)
+    let _ana = t_id(hub.connect(t_principal("ana"), 0))
+    assert hub.revoke_session("sess-ana", 0) == 1
+    assert hub.is_revoked("sess-ana")
+    assert hub.connect(t_principal("ana"), 500) is .Err(_)
+    // After the TTL the entry is pruned (sweep or connect path).
+    let _ = hub.sweep(1001)
+    assert !hub.is_revoked("sess-ana")
+    assert hub.stats().revoked_pruned_total == 1
+    assert hub.connect(t_principal("ana"), 1002) is .Ok(_)
+    // The store is capped: oldest entries evict first.
+    let _ = hub.revoke_session("s1", 2000)
+    let _ = hub.revoke_session("s2", 2000)
+    let _ = hub.revoke_session("s3", 2000)
+    assert hub.revoked_count() == 2
+    assert !hub.is_revoked("s1")
+    assert hub.is_revoked("s3")
+}
+
+test "disconnect reason cannot inject event lines" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 0))
+    let _ = hub.drain_events(0)
+    assert hub.disconnect(a, 10, "bye\n\ndata: forged\r\nretry: 0")
+    let events = hub.drain_events(0)
+    assert events.len() == 1
+    assert !events[0].status.contains("\n")
+    assert !events[0].status.contains("\r")
+}
+
+test "envelope codec stream round trip and decode caps" {
+    let e = envelope_with_stream(
+        envelope_with_correlation(envelope("m", "hi"), "c1"), "src-1",
+    )
+    e.id = 7
+    let wire = encode_envelope(e)
+    assert wire.contains("\"stream\":\"src-1\"")
+    let back_r = decode_envelope(wire)
+    assert back_r is .Ok(_)
+    if back_r is .Ok(back) {
+        assert back.stream_id == "src-1"
+        assert back.correlation_id == "c1"
+    }
+    // Unstreamed envelopes keep the original wire form.
+    assert !encode_envelope(envelope("m", "hi")).contains("stream")
+    // Oversized correlation in wire form is refused.
+    let big_corr = envelope_with_correlation(
+        envelope("m", "hi"), t_repeat("c", 129),
+    )
+    assert decode_envelope(encode_envelope(big_corr)) is .Err(_)
+    // Oversized input is refused before parsing.
+    assert decode_envelope(t_repeat("x", 2097153)) is .Err(_)
+}
+
+test "resume restore is not throttled by a tiny rate burst" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 1
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let ana = t_id(hub.connect(t_principal("ana"), 0))
+    // Join three rooms across refill windows.
+    assert t_bool(hub.join(ana, "r1", 0))
+    assert t_bool(hub.join(ana, "r2", 1000))
+    assert t_bool(hub.join(ana, "r3", 2000))
+    let token_r = hub.issue_resume_token(ana, "0123456789abcdef-entropy", 2000)
+    let token = match token_r { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana, 2100, "drop")
+    let resumed_r = hub.resume(
+        t_principal("ana"), token, 0, "0123456789abcdef-entropy", 2200,
+    )
+    assert resumed_r is .Ok(_)
+    if resumed_r is .Ok(resumed) {
+        assert resumed.rooms_restored == 3
+    }
+}
+
+test "topic trie index matches patterns and forgets churn" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 1000))
+    let b = t_id(hub.connect(t_principal("budi"), 1000))
+    let c = t_id(hub.connect(t_principal("citra"), 1000))
+    assert t_bool(hub.subscribe(a, "chat.#", 1000))
+    assert t_bool(hub.subscribe(b, "chat.*.messages", 1000))
+    assert t_bool(hub.subscribe(c, "chat.42.messages", 1000))
+    assert t_bool(hub.subscribe(c, "#", 1000))
+    // Deduped, in connection order, however many patterns match.
+    assert hub.subscribers("chat.42.messages") == [a, b, c]
+    assert hub.subscribers("chat.42.other") == [a, c]
+    assert hub.subscribers("other.x") == [c]
+    assert hub.subscribers("chat") == [a, c]
+    assert hub.subscribers("bad topic!").is_empty()
+    // Unsubscribe and disconnect leave stale trie entries that must
+    // never deliver again.
+    assert hub.unsubscribe(c, "#")
+    assert hub.subscribers("other.x").is_empty()
+    assert hub.subscribers("chat") == [a]
+    assert hub.disconnect(b, 2000, "bye")
+    assert hub.subscribers("chat.42.messages") == [a, c]
+    let d = t_delivery(hub.publish(
+        "chat.42.messages", envelope("m", "hi"), 3000,
+    ))
+    assert d.queued == 2
+}
+
+test "monotonic clock guard clamps regressions" {
+    let hub = Hub.new()
+    let a = t_id(hub.connect(t_principal("ana"), 100000))
+    assert hub.last_now_ms() == 100000
+    assert hub.clock_regressions() == 0
+    // A regressed touch must not backdate activity.
+    assert hub.touch(a, 50000)
+    assert hub.clock_regressions() == 1
+    let snap = hub.connection(a)
+    assert snap is .Some(_)
+    if snap is .Some(conn) {
+        assert conn.last_seen_ms == 100000
+    }
+    // A backdated connect must not resurrect an expired principal.
+    let eve = principal_expiring(t_principal("eve"), 60000)
+    assert hub.connect(eve, 1000) is .Err(_)
+    assert hub.clock_regressions() == 2
+    // A backdated sweep expires nobody; read-only due_pings clamps
+    // without counting as a presented timestamp.
+    assert hub.sweep(0).is_empty()
+    assert hub.clock_regressions() == 3
+    assert hub.due_pings(0).is_empty()
+    assert hub.clock_regressions() == 3
+    // Envelope timestamps are stamped at the high-water mark.
+    let d = t_delivery(hub.send_to(a, envelope("m", "hi"), 10))
+    assert d.queued == 1
+    let out = hub.drain(a, 0, 0)
+    assert out.len() == 1 && out[0].ts_ms == 100000
+    // Presence event timestamps never go backwards either.
+    for event in hub.drain_events(0) {
+        assert event.ts_ms == 100000
+    }
+}
+
+test "indexes stay consistent under churn and queued bytes account" {
+    let hub = Hub.new()
+    let ids = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= 50 { break }
+        let id = t_id(hub.connect(t_principal("user-${i}"), 1000))
+        assert id > 0
+        assert t_bool(hub.join(id, "big", 1000))
+        assert t_bool(hub.subscribe(id, "t.#", 1000))
+        ids.push(id)
+        i = i + 1
+    }
+    assert hub.room_member_count("big") == 50
+    assert hub.subscriber_count("t.x") == 50
+    // Disconnect every second connection.
+    i = 0
+    loop {
+        if i >= 50 { break }
+        if i % 2 == 0 {
+            assert hub.disconnect(ids[i], 2000, "bye")
+        }
+        i = i + 1
+    }
+    assert hub.connection_count() == 25
+    assert hub.room_member_count("big") == 25
+    assert hub.presence("big").len() == 25
+    assert hub.subscriber_count("t.x") == 25
+    assert hub.user_connections("user-3").len() == 1
+    assert hub.user_connections("user-4").is_empty()
+    assert hub.is_online("user-3")
+    assert !hub.is_online("user-4")
+    // Member order is join order with the departed filtered out.
+    let members = hub.room_members("big")
+    assert members.len() == 25 && members[0] == ids[1]
+    // Queued-byte accounting across publish, drain, ack, disconnect.
+    let d = t_delivery(hub.publish("t.x", envelope("ev", "hi"), 3000))
+    assert d.queued == 25
+    let one = envelope_size(hub.peek(ids[1], 1)[0])
+    assert hub.stats().queued_bytes == one * 25
+    assert hub.drain(ids[1], 0, 0).len() == 1
+    assert hub.stats().queued_bytes == one * 24
+    let taken = hub.take_for_delivery(ids[3], 0, 0)
+    assert taken.len() == 1
+    assert hub.ack(ids[3], taken[0].id, 0)
+    assert hub.stats().queued_bytes == one * 23
+    assert hub.disconnect(ids[5], 4000, "bye")
+    assert hub.stats().queued_bytes == one * 22
+    // A closed room's name is reusable at once.
+    assert hub.close_room("big", 5000)
+    assert hub.room_count() == 0
+    assert t_bool(hub.create_room("big", 0, 5000))
+    assert t_bool(hub.join(ids[1], "big", 5000))
+    assert hub.room_member_count("big") == 1
+}
+
+test "revoked session index evicts oldest past the cap" {
+    let cfg = default_config()
+    cfg.max_revoked_sessions = 3
+    let hub = Hub.with_config(cfg)
+    let _ = hub.revoke_session_until("s1", 1000, 999999)
+    let _ = hub.revoke_session_until("s2", 1000, 999999)
+    let _ = hub.revoke_session_until("s3", 1000, 999999)
+    let _ = hub.revoke_session_until("s4", 1000, 999999)
+    assert hub.revoked_count() == 3
+    assert !hub.is_revoked("s1")
+    assert hub.is_revoked("s4")
+    // Pruning before the earliest expiry is a no-op; at expiry it
+    // clears the index too.
+    assert hub.prune_revoked_sessions(2000) == 0
+    assert hub.prune_revoked_sessions(999999) == 3
+    assert hub.revoked_count() == 0
+    assert !hub.is_revoked("s4")
+}
+
+test "resume index serves several users and topic replay" {
+    let hub = Hub.new()
+    let ana = t_id(hub.connect(t_principal("ana"), 1000))
+    let budi = t_id(hub.connect(t_principal("budi"), 1000))
+    assert t_bool(hub.subscribe(ana, "chat.#", 1000))
+    assert t_bool(hub.subscribe(budi, "chat.#", 1000))
+    let ta = match hub.issue_resume_token(
+        ana, "0123456789abcdef-entropy", 1000,
+    ) { .Ok(v) => v, .Err(_) => "" }
+    let tb = match hub.issue_resume_token(
+        budi, "0123456789abcdef-entropy", 1000,
+    ) { .Ok(v) => v, .Err(_) => "" }
+    assert hub.disconnect(ana, 2000, "drop")
+    assert hub.disconnect(budi, 2000, "drop")
+    assert hub.resume_pending("ana") && hub.resume_pending("budi")
+    assert hub.resume_session_count() == 2
+    // Published while both are away: replay must find both through
+    // the resume topic index.
+    let d = t_delivery(hub.publish("chat.x", envelope("m", "hi"), 3000))
+    assert d.targeted == 0
+    let rb = hub.resume(
+        t_principal("budi"), tb, 0, "0123456789abcdef-entropy", 4000,
+    )
+    assert rb is .Ok(_)
+    if rb is .Ok(resumed) {
+        assert resumed.replay.len() == 1
+        assert resumed.subscriptions_restored == 1
+    }
+    assert hub.resume_pending("ana")
+    assert !hub.resume_pending("budi")
+    let ra = hub.resume(
+        t_principal("ana"), ta, 0, "0123456789abcdef-entropy", 4000,
+    )
+    assert ra is .Ok(_)
+    if ra is .Ok(resumed) {
+        assert resumed.replay.len() == 1
+    }
+    assert hub.resume_session_count() == 0
+}
+
+test "scale smoke twelve hundred connections" {
+    let hub = Hub.new()
+    let ids = Vec.new<u64>()
+    let i: u64 = 0
+    loop {
+        if i >= 1200 { break }
+        let id = t_id(hub.connect(t_principal("scale-${i}"), 1000))
+        assert id > 0
+        assert t_bool(hub.join(id, "room-${i % 10}", 1000))
+        assert t_bool(hub.subscribe(id, "t${i % 10}.events", 1000))
+        ids.push(id)
+        i = i + 1
+    }
+    assert hub.connection_count() == 1200
+    assert hub.room_member_count("room-3") == 120
+    assert hub.subscriber_count("t3.events") == 120
+    assert hub.presence("room-3").len() == 120
+    let d = t_delivery(hub.publish(
+        "t3.events", envelope("ev", "hi"), 2000,
+    ))
+    assert d.queued == 120
+    for id in ids {
+        assert hub.disconnect(id, 3000, "bye")
+    }
+    assert hub.connection_count() == 0
+    assert hub.room_count() == 0
+    assert hub.subscriber_count("t3.events") == 0
+    assert hub.stats().queued_bytes == 0
+    assert hub.pending_events() <= 4096
+}
+
+test "slow consumer resume snapshot survives disconnect" {
+    let cfg = default_config()
+    cfg.policy = .Disconnect
+    cfg.outbox_max_messages = 1
+    let hub = Hub.with_config(cfg)
+    let ana = t_id(hub.connect(t_principal("ana"), 1000))
+    assert t_bool(hub.join(ana, "lobby", 1000))
+    assert t_bool(hub.subscribe(ana, "chat.#", 1000))
+    let token = match hub.issue_resume_token(
+        ana, "0123456789abcdef-entropy", 1000,
+    ) { .Ok(v) => v, .Err(_) => "" }
+    let _ = hub.send_to(ana, envelope("m", "one"), 2000)
+    let d = t_delivery(hub.send_to(ana, envelope("m", "two"), 2000))
+    assert d.disconnected.len() == 1
+    assert !hub.is_connected(ana)
+    assert hub.disconnect(ana, 3000, "slow_consumer")
+    let r = hub.resume(
+        t_principal("ana"), token, 0, "0123456789abcdef-entropy", 4000,
+    )
+    assert r is .Ok(_)
+    if r is .Ok(resumed) {
+        assert resumed.rooms_restored == 1
+        assert resumed.subscriptions_restored == 1
+        assert resumed.replay.len() >= 1
+    }
+}
+
+// ---------- differential security review ----------
+
+fn p_principal(user: str, scopes: Vec<str>) -> Principal {
+    principal_with_scopes(principal(user, "sess-${user}"), scopes)
+}
+fn p_id(r: Result<u64, str>) -> u64 { match r { .Ok(v) => v, .Err(_) => 0 } }
+fn p_token(mut hub: Hub, id: u64, now: u64) -> str {
+    let r = hub.issue_resume_token(id, "0123456789abcdef-entropy", now)
+    match r { .Ok(v) => v, .Err(_) => "" }
+}
+
+test "security dm room spoof must not replay to room member" {
+    let hub = Hub.new()
+    let victim = p_id(hub.connect(p_principal("victim", ["join:secret"]), 0))
+    let _ = hub.join(victim, "secret", 0)
+    let tok = p_token(mut hub, victim, 0)
+    assert hub.disconnect(victim, 10, "drop")
+    let atk = p_id(hub.connect(p_principal("atk", ["send:atk"]), 20))
+    let e = envelope_in_room("dm", "secret", "spoofed")
+    assert hub.send_to_from(atk, atk, e, 20) is .Ok(_)
+    let got = hub.drain(atk, 0, 0)
+    assert got.len() == 1 && got[0].room == ""
+    let r = hub.resume(p_principal("victim", ["join:secret"]), tok, 0, "fedcba9876543210-entropy", 30)
+    assert r is .Ok(_)
+    if r is .Ok(v) { assert v.replay.len() == 0 }
+}
+
+test "security publish room spoof and room topic spoof cleared" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(p_principal("ana", ["publish:news.#", "join:chat", "subscribe:#"]), 0))
+    let _ = hub.join(a, "chat", 0)
+    let _ = hub.subscribe(a, "#", 0)
+    let e1 = envelope_in_room("story", "secret", "x")
+    assert hub.publish_from(a, "news.tech", e1, 10) is .Ok(_)
+    let e2 = envelope_on_topic("chat.message", "admin.alerts", "y")
+    assert hub.broadcast_room_except("chat", a, e2, 11) is .Ok(_)
+    // broadcast_room_except excludes sender; use second member check via publish drain only
+    let got = hub.drain(a, 0, 0)
+    assert got.len() == 1 && got[0].room == "" && got[0].topic == "news.tech"
+}
+
+test "security resume tenant mismatch and scope downgrade replay" {
+    let hub = Hub.new()
+    let ana = principal_in_tenant(p_principal("ana", ["join:secret"]), "acme")
+    let a = p_id(hub.connect(ana, 0))
+    let _ = hub.join(a, "secret", 0)
+    let b = p_id(hub.connect(p_principal("budi", ["join:secret"]), 0))
+    let _ = hub.join(b, "secret", 0)
+    let tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 10, "drop")
+    let _ = hub.broadcast_room_except("secret", b, envelope("m", "classified"), 20)
+    // Same user+session, different tenant: refused.
+    let other_tenant = principal_in_tenant(p_principal("ana", ["join:secret"]), "globex")
+    assert hub.resume(other_tenant, tok, 0, "fedcba9876543210-entropy", 30) is .Err(_)
+    // Downgraded scopes (no join): room replay withheld.
+    let r = hub.resume(p_principal("ana", []), tok, 0, "fedcba9876543210-entropy", 40)
+    // tenant "" also mismatches acme snapshot, so this may Err; either is safe
+    if r is .Ok(v) { assert v.replay.len() == 0 }
+}
+
+test "security resume scope downgrade same tenant withholds room replay" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(p_principal("ana", ["join:secret"]), 0))
+    let _ = hub.join(a, "secret", 0)
+    let b = p_id(hub.connect(p_principal("budi", ["join:secret"]), 0))
+    let _ = hub.join(b, "secret", 0)
+    let tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 10, "drop")
+    let _ = hub.broadcast_room_except("secret", b, envelope("m", "classified"), 20)
+    let r = hub.resume(p_principal("ana", []), tok, 0, "fedcba9876543210-entropy", 30)
+    assert r is .Ok(_)
+    if r is .Ok(v) { assert v.replay.len() == 0 && v.rooms_restored == 0 }
+}
+
+test "security presence room hides offline user" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(p_principal("ana", ["join:public"]), 0))
+    let b = p_id(hub.connect(p_principal("budi", ["join:public"]), 0))
+    let _ = hub.join(a, "public", 0)
+    let _ = hub.join(b, "public", 0)
+    let _ = hub.set_status(b, .Offline, 10)
+    let snap = hub.presence("public")
+    assert snap.len() == 1 && snap[0].user == "ana"
+}
+
+test "security resume replay respects outbox cap" {
+    let cfg = default_config()
+    cfg.outbox_max_messages = 2
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", []), 0))
+    let tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 10, "drop")
+    let i: u64 = 0
+    loop {
+        if i >= 5 { break }
+        let _ = hub.send_to_user("ana", envelope("dm", "m${i}"), 20 + i)
+        i = i + 1
+    }
+    let r = hub.resume(p_principal("ana", []), tok, 0, "fedcba9876543210-entropy", 100)
+    assert r is .Ok(_)
+    if r is .Ok(v) {
+        assert hub.outbox_len(v.connection_id) <= 2
+        assert v.replay.len() <= 2
+        assert v.resync_required
+    }
+}
+
+test "security valid name rejects consecutive separators" {
+    assert !valid_name("acme::secret")
+    assert !valid_name("acme..secret")
+    assert !valid_name("acme.:secret")
+    assert valid_name("acme:chat:42")
+    assert valid_name("chat.message")
+}
+
+test "security disconnect policy cuts slow consumer even when global full" {
+    let cfg = default_config()
+    cfg.policy = .Disconnect
+    cfg.outbox_max_messages = 1
+    cfg.global_outbox_max_bytes = 260
+    let hub = Hub.with_config(cfg)
+    let slow = p_id(hub.connect(p_principal("slow", []), 0))
+    let other = p_id(hub.connect(p_principal("other", []), 0))
+    // Slow fills its 1-message outbox; other fills the global budget.
+    let _ = hub.send_to(slow, envelope("m", "x"), 0)
+    let _ = hub.send_to(other, envelope("m", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"), 0)
+    let d_r = hub.send_to(slow, envelope("m", "y"), 0)
+    assert d_r is .Ok(_)
+    if d_r is .Ok(d) { assert d.disconnected.len() == 1 }
+    assert !hub.is_connected(slow)
+}
+
+test "security presence of past grace is gone" {
+    let cfg = default_config()
+    cfg.resume_grace_ms = 1000
+    let hub = Hub.with_config(cfg)
+    let a = p_id(hub.connect(p_principal("ana", ["join:secret"]), 0))
+    let _ = hub.join(a, "secret", 0)
+    let _tok = p_token(mut hub, a, 0)
+    assert hub.disconnect(a, 100, "drop")
+    // Advance hub clock past grace via another connection.
+    let _b = p_id(hub.connect(p_principal("budi", []), 5000))
+    assert hub.presence_of("ana") is .None
+    assert !hub.resume_pending("ana")
+}
+
+test "security publish invalid envelope does not burn correlation" {
+    let hub = Hub.new()
+    let a = p_id(hub.connect(p_principal("ana", ["publish:news.#", "subscribe:#"]), 0))
+    let _ = hub.subscribe(a, "#", 0)
+    let bad = envelope_with_correlation(envelope("bad event!", "x"), "corr-1")
+    assert hub.publish_from(a, "news.tech", bad, 0) is .Err(_)
+    let good = envelope_with_correlation(envelope("story", "x"), "corr-1")
+    assert hub.publish_from(a, "news.tech", good, 1) is .Ok(_)
+}
+
+test "security broadcast fanout costs more than one token" {
+    let cfg = default_config()
+    cfg.client_rate_burst = 2
+    cfg.client_rate_per_sec = 1
+    let hub = Hub.with_config(cfg)
+    let sender = p_id(hub.connect(p_principal("sender", ["broadcast:*"]), 0))
+    let i: u64 = 0
+    loop {
+        if i >= 200 { break }
+        let _ = p_id(hub.connect(p_principal("u${i}", []), 0))
+        i = i + 1
+    }
+    assert hub.broadcast_except(sender, envelope("m", "x"), 0) is .Ok(_)
+    // 200 targets must cost >1 token: second immediate broadcast refused.
+    assert hub.broadcast_except(sender, envelope("m", "y"), 0) is .Err(_)
 }

@@ -244,6 +244,10 @@ test "reassembler protocol errors" {
         payload: [65],
     }
     assert r.push(stray) is .Err(_)
+    // Any protocol error poisons the reassembler until reset.
+    assert r.is_poisoned()
+    r.reset()
+    assert !r.is_poisoned()
     let start = WsFrame {
         fin: false,
         opcode: WS_OP_BINARY,
@@ -258,6 +262,15 @@ test "reassembler protocol errors" {
         payload: [65],
     }
     assert r.push(clash) is .Err(_)
+    assert r.buffered_bytes() == 0
+    r.reset()
+    let start2 = WsFrame {
+        fin: false,
+        opcode: WS_OP_BINARY,
+        masked: false,
+        payload: [1, 2, 3],
+    }
+    assert r.push(start2) is .Ok(_)
     let over = WsFrame {
         fin: true,
         opcode: WS_OP_CONTINUATION,
@@ -451,4 +464,110 @@ test "frame text validation" {
     assert ws_opcode_name(7) == "unknown"
     assert ws_is_control(WS_OP_CLOSE)
     assert !ws_is_control(WS_OP_TEXT)
+}
+
+test "reassembler revalidates hand built frames and poisons" {
+    // Unknown opcode built by hand (never went through the decoder).
+    let r = WsReassembler.new(0)
+    let bad_op = WsFrame {
+        fin: true,
+        opcode: 3,
+        masked: false,
+        payload: [65],
+    }
+    assert r.push(bad_op) is .Err(_)
+    assert r.is_poisoned()
+    // Even a valid frame is refused until reset.
+    let good = WsFrame {
+        fin: true,
+        opcode: WS_OP_TEXT,
+        masked: false,
+        payload: std.bytes.of_str("hi"),
+    }
+    assert r.push(good) is .Err(_)
+    r.reset()
+    assert r.push(good) is .Ok(_)
+    // Fragmented control frame built by hand.
+    let frag_ping = WsFrame {
+        fin: false,
+        opcode: WS_OP_PING,
+        masked: false,
+        payload: [1],
+    }
+    assert r.push(frag_ping) is .Err(_)
+    r.reset()
+    // Oversized control frame built by hand.
+    let big_ping = WsFrame {
+        fin: true,
+        opcode: WS_OP_PING,
+        masked: false,
+        payload: w_filled(126, 65),
+    }
+    assert r.push(big_ping) is .Err(_)
+    assert r.is_poisoned()
+}
+
+test "reassembler fragment cap and deadline stop slowloris" {
+    let r = WsReassembler.new_limited(0, 4, 0)
+    let start = WsFrame {
+        fin: false,
+        opcode: WS_OP_BINARY,
+        masked: false,
+        payload: [1],
+    }
+    assert r.push(start) is .Ok(_)
+    let cont = WsFrame {
+        fin: false,
+        opcode: WS_OP_CONTINUATION,
+        masked: false,
+        payload: [1],
+    }
+    assert r.push(cont) is .Ok(_)
+    assert r.push(cont) is .Ok(_)
+    assert r.push(cont) is .Ok(_)
+    // Fifth fragment exceeds the cap of 4.
+    assert r.push(cont) is .Err(_)
+    assert r.buffered_bytes() == 0
+    // Deadline: a fragment left open too long is refused.
+    let r2 = WsReassembler.new_limited(0, 0, 1000)
+    assert r2.push_at(start, 100) is .Ok(_)
+    let last = WsFrame {
+        fin: true,
+        opcode: WS_OP_CONTINUATION,
+        masked: false,
+        payload: [2],
+    }
+    assert r2.push_at(last, 1101) is .Err(_)
+    assert r2.is_poisoned()
+    // Within the deadline the same message completes.
+    let r3 = WsReassembler.new_limited(0, 0, 1000)
+    assert r3.push_at(start, 100) is .Ok(_)
+    let done = r3.push_at(last, 1100)
+    assert done is .Ok(_)
+    if done is .Ok(v) {
+        assert v is .Some(_)
+        if v is .Some(msg) { assert msg.payload.len() == 2 }
+    }
+}
+
+test "mask key derivation requires real entropy" {
+    assert ws_mask_key_from_entropy([1, 2, 3]) is .Err(_)
+    let entropy = w_filled(32, 7)
+    let key_r = ws_mask_key_from_entropy(entropy)
+    assert key_r is .Ok(_)
+    if key_r is .Ok(key) { assert key.len() == 4 }
+    // Different entropy, different key.
+    let other_r = ws_mask_key_from_entropy(w_filled(32, 8))
+    if key_r is .Ok(key) {
+        if other_r is .Ok(other) {
+            assert !w_bytes_eq(key, other)
+        }
+    }
+}
+
+test "security ws duplicate cookie and ambiguous path refused" {
+    let head = "GET //evil HTTP/1.1\r\nHost: app.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://app.example.com\r\nCookie: session=attacker\r\nCookie: session=victim\r\n\r\n"
+    assert ws_check_upgrade_request(head, ["https://app.example.com"], []) is .Err(_)
+    let head2 = "GET /\\admin HTTP/1.1\r\nHost: app.example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nOrigin: https://app.example.com\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"
+    assert ws_check_upgrade_request(head2, ["https://app.example.com"], []) is .Err(_)
 }

@@ -19,7 +19,170 @@ fn empty_delivery() -> Delivery {
     }
 }
 
-pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+
+// Local scaling benchmark: 10,000 connections (the default
+// max_connections) in one hub, no sockets. Phases time connect +
+// join + subscribe, indexed lookups, topic publish, room broadcast,
+// full broadcast + drain, and mass disconnect. Counts are verified
+// and printed next to every timing; a wrong count prints FAIL.
+// Run: cd examples && blood run --release -- bench
+fn bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let n: u64 = 10000
+    let now: u64 = 1000000
+    let hub = Hub.new()
+    let ids = Vec.new<u64>()
+
+    let timer = std.time.Timer.start()
+    let i: u64 = 0
+    loop {
+        if i >= n { break }
+        let id = hub.connect(
+            principal_with_scopes(
+                principal("user-${i}", "sess-${i}"),
+                ["join:*", "subscribe:#", "publish:#", "send:*",
+                 "broadcast:*"],
+            ),
+            now,
+        ).ok() ?? 0
+        if id == 0 {
+            std.sys.Stdio.write_out("FAIL connect at ${i}\n")?
+            return
+        }
+        let _ = hub.join(id, "room-${i % 100}", now)
+        let _ = hub.subscribe(id, "t${i % 100}.events", now)
+        if i % 1000 == 0 {
+            let _ = hub.subscribe(id, "t*.alerts", now)
+        }
+        ids.push(id)
+        i = i + 1
+    }
+    let connect_ms = timer.elapsed_ms()
+    std.sys.Stdio.write_out(
+        "connections=${hub.connection_count()} rooms=${hub.room_count()} connect+join+subscribe ms=${connect_ms}\n",
+    )?
+
+    // Indexed lookups: every connection by id and by user, plus
+    // topic/room/presence reads whose cost must follow the result
+    // size, not the 10k table.
+    let timer2 = std.time.Timer.start()
+    let found: u64 = 0
+    i = 0
+    loop {
+        if i >= n { break }
+        if hub.is_connected(ids[i]) { found = found + 1 }
+        found = found + hub.user_connections("user-${i}").len()
+        i = i + 1
+    }
+    let rounds: u64 = 0
+    loop {
+        if rounds >= 1000 { break }
+        found = found + hub.subscriber_count("t42.events")
+        found = found + hub.room_member_count("room-42")
+        rounds = rounds + 1
+    }
+    rounds = 0
+    loop {
+        if rounds >= 100 { break }
+        found = found + hub.presence("room-42").len()
+        rounds = rounds + 1
+    }
+    let lookup_ms = timer2.elapsed_ms()
+    // 10k is_connected + 10k user lookups + 1000*(100+100) + 100*100.
+    let expect_found = n * 2 + 210000
+    std.sys.Stdio.write_out(
+        "lookups found=${found} expect=${expect_found} ms=${lookup_ms}\n",
+    )?
+    if found != expect_found {
+        std.sys.Stdio.write_out("FAIL lookup count\n")?
+        return
+    }
+
+    // Topic publish: 100 rounds to a 100-subscriber topic.
+    let timer3 = std.time.Timer.start()
+    let queued: u64 = 0
+    rounds = 0
+    loop {
+        if rounds >= 100 { break }
+        let d = match hub.publish(
+            "t42.events", envelope("ev", "hi"), now,
+        ) { .Ok(v) => v, .Err(_) => empty_delivery() }
+        queued = queued + d.queued
+        rounds = rounds + 1
+    }
+    let publish_ms = timer3.elapsed_ms()
+    std.sys.Stdio.write_out(
+        "publish 100 rounds x 100 subscribers queued=${queued} ms=${publish_ms}\n",
+    )?
+    if queued != 10000 {
+        std.sys.Stdio.write_out("FAIL publish count\n")?
+        return
+    }
+
+    // Room broadcast (100 members, sender excluded) x100, then one
+    // full broadcast to all 10k and a drain of every outbox.
+    let timer4 = std.time.Timer.start()
+    queued = 0
+    rounds = 0
+    loop {
+        if rounds >= 100 { break }
+        let d = match hub.broadcast_room_except(
+            "room-7", ids[7], envelope("ev", "hi"), now,
+        ) { .Ok(v) => v, .Err(_) => empty_delivery() }
+        queued = queued + d.queued
+        rounds = rounds + 1
+    }
+    let room_ms = timer4.elapsed_ms()
+    std.sys.Stdio.write_out(
+        "room broadcast 100 rounds x 99 queued=${queued} ms=${room_ms}\n",
+    )?
+    if queued != 9900 {
+        std.sys.Stdio.write_out("FAIL room broadcast count\n")?
+        return
+    }
+
+    let timer5 = std.time.Timer.start()
+    let d = match hub.broadcast(envelope("ev", "hi"), now) {
+        .Ok(v) => v, .Err(_) => empty_delivery(),
+    }
+    let drained: u64 = 0
+    for id in ids {
+        drained = drained + hub.drain(id, 0, now).len()
+    }
+    let broadcast_ms = timer5.elapsed_ms()
+    std.sys.Stdio.write_out(
+        "broadcast queued=${d.queued} drained=${drained} queued_bytes=${hub.stats().queued_bytes} ms=${broadcast_ms}\n",
+    )?
+    if d.queued != n || hub.stats().queued_bytes != 0 {
+        std.sys.Stdio.write_out("FAIL broadcast/drain count\n")?
+        return
+    }
+
+    // Mass disconnect: tombstone + indexes, amortized compaction.
+    let timer6 = std.time.Timer.start()
+    let cut: u64 = 0
+    for id in ids {
+        if hub.disconnect(id, now + 1000, "bench done") {
+            cut = cut + 1
+        }
+    }
+    let disconnect_ms = timer6.elapsed_ms()
+    std.sys.Stdio.write_out(
+        "disconnect cut=${cut} remaining=${hub.connection_count()} rooms=${hub.room_count()} subscribers=${hub.subscriber_count("t42.events")} ms=${disconnect_ms}\n",
+    )?
+    if cut != n || hub.connection_count() != 0 {
+        std.sys.Stdio.write_out("FAIL disconnect count\n")?
+        return
+    }
+    std.sys.Stdio.write_out("bench ok\n")?
+}
+
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    for arg in std.os.args() {
+        if arg == "bench" {
+            bench()?
+            return
+        }
+    }
     let hub = Hub.new()
     let now: u64 = 100000
     let ana = hub.connect(principal_with_scopes(principal("ana", "sess-ana"), ["join:chat:42", "publish:chat.#"]), now).ok() ?? 0
@@ -44,13 +207,21 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("topic delivery targeted=${pub_delivery.targeted} queued=${pub_delivery.queued}\n")?
     std.sys.Stdio.write_out("presence in chat:42 = ${hub.online_users("chat:42").len()} users\n")?
 
-    // Drain Budi's outbox and carry the first envelope over a masked
-    // client WebSocket frame, then decode it as the server would.
-    let drained = hub.drain(budi, 0)
+    // Take Budi's outbox into the ack window and carry the first
+    // envelope over a masked client WebSocket frame, then decode it
+    // as the server would and ack it. (Demo entropy only: a real
+    // client draws fresh CSPRNG bytes for every frame's mask key.)
+    let drained = hub.take_for_delivery(budi, 0, now)
     std.sys.Stdio.write_out("budi outbox drained=${drained.len()}\n")?
     if drained.len() > 0 {
         let wire = encode_envelope(drained[0])
-        let frame = match ws_encode_text_masked(wire, [55, 250, 33, 61]) {
+        let mask_key = match ws_mask_key_from_entropy(
+            std.bytes.of_str("demo-entropy-not-for-production"),
+        ) {
+            .Ok(v) => v,
+            .Err(_) => Vec.new<u8>(),
+        }
+        let frame = match ws_encode_text_masked(wire, mask_key) {
             .Ok(v) => v,
             .Err(_) => Vec.new<u8>(),
         }
@@ -64,6 +235,13 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
             }
             std.sys.Stdio.write_out("round-trip event=${env.event} room=${env.room} payload=${env.payload}\n")?
         }
+        let _ = hub.ack(budi, drained[0].id, now)
+        // The same envelope as a Server-Sent Events block.
+        let sse = match sse_encode_envelope(drained[0]) {
+            .Ok(v) => v,
+            .Err(_) => "",
+        }
+        std.sys.Stdio.write_out("sse bytes=${sse.len()}\n")?
     }
 
     // Handshake accept key for the RFC 6455 example client key.

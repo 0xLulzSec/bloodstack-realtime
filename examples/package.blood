@@ -3,7 +3,7 @@ Package {
     name: "bloodstack_realtime_example"
     version: "0.1.0"
     entry: "bloodstack_realtime.main"
-    caps: [.Stdio]
+    caps: [.Clock, .Env, .Stdio]
     deps: [
         Dep { name: "bloodstack_realtime", source: .Path { path: ".." }, caps: [] }
     ]

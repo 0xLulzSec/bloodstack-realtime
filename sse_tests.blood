@@ -1,0 +1,160 @@
+namespace bloodstack_realtime
+
+fn s_ok(r: Result<str, str>) -> str {
+    match r { .Ok(v) => v.clone(), .Err(_) => "" }
+}
+
+test "sse envelope round trip through chunked parser" {
+    let e = envelope("chat.message", "halo\nsemua")
+    e.id = 42
+    e.room = "chat:42"
+    let block = s_ok(sse_encode_envelope(e))
+    assert block.starts_with("id: 42\nevent: chat.message\ndata: ")
+    assert block.ends_with("\n\n")
+    // Feed the parser in awkward chunks, splitting lines and blocks.
+    let parser = SseParser.new(0)
+    let events = Vec.new<SseEvent>()
+    let i: u64 = 0
+    loop {
+        if i >= block.len() { break }
+        let end = i + 7
+        if end > block.len() { end = block.len() }
+        let chunk_r = parser.push(block[i..end])
+        assert chunk_r is .Ok(_)
+        if chunk_r is .Ok(got) {
+            for ev in got { events.push(ev.clone()) }
+        }
+        i = end
+    }
+    assert events.len() == 1
+    assert events[0].id == "42"
+    assert events[0].event == "chat.message"
+    let back_r = sse_parse_envelope(events[0])
+    assert back_r is .Ok(_)
+    if back_r is .Ok(back) {
+        assert back.id == 42
+        assert back.payload == "halo\nsemua"
+        assert back.room == "chat:42"
+    }
+}
+
+test "sse payload cannot inject a second event" {
+    let forged = "hello\n\ndata: forged\n\nevent: admin\ndata: pwned"
+    let block = s_ok(sse_encode("chat.message", "7", forged))
+    let parser = SseParser.new(0)
+    let events_r = parser.push(block)
+    assert events_r is .Ok(_)
+    if events_r is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].event == "chat.message"
+        assert events[0].data == forged
+    }
+    // CRLF and CR in data round-trip as LF-joined lines.
+    let block2 = s_ok(sse_encode("", "", "a\r\nb\rc"))
+    let parser2 = SseParser.new(0)
+    let events2_r = parser2.push(block2)
+    if events2_r is .Ok(events2) {
+        assert events2.len() == 1
+        assert events2[0].data == "a\nb\nc"
+    }
+}
+
+test "sse encoder refuses invalid event id comment and retry" {
+    assert sse_encode("bad event!", "1", "x") is .Err(_)
+    assert sse_encode("ok", "1\n\ndata: forged", "x") is .Err(_)
+    assert sse_encode("ok", "has space", "x") is .Err(_)
+    assert sse_comment("hi\n\ndata: forged") is .Err(_)
+    assert sse_retry(3600001) is .Err(_)
+    assert s_ok(sse_retry(3000)) == "retry: 3000\n\n"
+    assert sse_heartbeat() == ": ping\n\n"
+    // A forged id/event mismatch is refused on parse.
+    let e = envelope("chat.message", "hi")
+    e.id = 5
+    let ev = SseEvent {
+        event: "chat.message",
+        id: "999",
+        data: encode_envelope(e),
+        retry_ms: 0,
+    }
+    assert sse_parse_envelope(ev) is .Err(_)
+}
+
+test "sse parser comments retry unknown fields and caps" {
+    let parser = SseParser.new(0)
+    let stream = ": ping\n\nretry: 5000\n\nunknown: field\ndata: hi\n\n"
+    let events_r = parser.push(stream)
+    assert events_r is .Ok(_)
+    if events_r is .Ok(events) {
+        assert events.len() == 2
+        assert events[0].retry_ms == 5000
+        assert events[1].data == "hi"
+    }
+    // CRLF stream.
+    let parser2 = SseParser.new(0)
+    let crlf_r = parser2.push("id: 3\r\nevent: m\r\ndata: yo\r\n\r\n")
+    if crlf_r is .Ok(events2) {
+        assert events2.len() == 1
+        assert events2[0].id == "3"
+        assert events2[0].data == "yo"
+    }
+    // An unterminated oversized block errors and poisons.
+    let parser3 = SseParser.new(16)
+    assert parser3.push("data: 0123456789abcdef0123456789") is .Err(_)
+    assert parser3.is_poisoned()
+    assert parser3.push("data: x\n\n") is .Err(_)
+    parser3.reset()
+    assert parser3.push("data: x\n\n") is .Ok(_)
+}
+
+test "sse response headers enforce origin policy" {
+    let allowed: Vec<str> = ["https://app.example.com"]
+    let head = s_ok(sse_response_headers("https://app.example.com", allowed))
+    assert head.starts_with("HTTP/1.1 200 OK\r\n")
+    assert head.contains("Content-Type: text/event-stream\r\n")
+    assert head.contains(
+        "Access-Control-Allow-Origin: https://app.example.com\r\n",
+    )
+    // Cross-site, absent, and null origins are refused with an allowlist.
+    assert sse_response_headers("https://evil.example.com", allowed) is .Err(_)
+    assert sse_response_headers("", allowed) is .Err(_)
+    assert sse_response_headers("null", allowed) is .Err(_)
+    // No allowlist: an Origin header is refused, absence is fine.
+    assert sse_response_headers(
+        "https://app.example.com", Vec.new<str>(),
+    ) is .Err(_)
+    assert sse_response_headers("", Vec.new<str>()) is .Ok(_)
+}
+
+test "sse last event id parsing is strict" {
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nLast-Event-ID: 1234\r\n\r\n"
+    let id_r = sse_last_event_id(head)
+    assert id_r is .Ok(_)
+    if id_r is .Ok(v) { assert v == 1234 }
+    let absent_r = sse_last_event_id("GET /events HTTP/1.1\r\nHost: x\r\n\r\n")
+    if absent_r is .Ok(v) { assert v == 0 }
+    assert sse_last_event_id(
+        "Last-Event-ID: 1\r\nLast-Event-ID: 2\r\n",
+    ) is .Err(_)
+    assert sse_last_event_id("Last-Event-ID: 12x\r\n") is .Err(_)
+    assert sse_last_event_id("Last-Event-ID: \r\n") is .Err(_)
+    assert sse_last_event_id(
+        "Last-Event-ID: 99999999999999999999\r\n",
+    ) is .Err(_)
+}
+
+test "sse parser cap is per event not per chunk" {
+    let parser = SseParser.new(16)
+    // Three complete small events in one chunk larger than the cap.
+    let events_r = parser.push("data: a\n\ndata: b\n\ndata: c\n\n")
+    assert events_r is .Ok(_)
+    if events_r is .Ok(events) { assert events.len() == 3 }
+    assert !parser.is_poisoned()
+}
+
+test "security sse origin echoed normalized" {
+    let r = sse_response_headers("https://APP.example.com:443", ["https://app.example.com"])
+    assert r is .Ok(_)
+    if r is .Ok(v) {
+        assert v.contains("Access-Control-Allow-Origin: https://app.example.com\r\n")
+    }
+}

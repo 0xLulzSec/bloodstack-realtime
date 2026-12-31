@@ -1,0 +1,456 @@
+namespace bloodstack_realtime
+
+// Server-Sent Events (text/event-stream) codec in pure Blood: encode
+// envelopes (or arbitrary events) as SSE blocks, parse an SSE stream
+// incrementally, and validate the response head's Origin policy.
+//
+// SSE is one-way server->client, which makes it the natural transport
+// for hub outboxes when the client only listens: drain/take envelopes,
+// sse_encode_envelope each one, write the block. Reconnects resume
+// through the standard Last-Event-ID header: the envelope id is the
+// SSE id, so a reconnecting client presents the last id it saw and
+// the caller feeds it to Hub.resume as last_seen_id.
+//
+// Injection safety: event names must pass valid_name, ids must be
+// plain tokens, and data is split into one `data:` line per line of
+// payload, so a payload containing "\n\ndata: forged" can never
+// smuggle a second event onto the wire. Envelope payloads ride inside
+// the JSON wire form, which escapes newlines anyway.
+//
+// Auth: SSE rides ordinary HTTP. Authenticate the request in the auth
+// layer (cookie or Bearer) and connect the verified Principal before
+// streaming. When auth rides on cookies, apply the same Origin policy
+// as the WebSocket handshake (sse_response_headers): a configured
+// allowlist requires an exact Origin match, and with no allowlist a
+// request carrying Origin is refused, so a browser cannot silently
+// ride cookie auth into a stream that forgot its allowlist. Note
+// EventSource cannot set Authorization headers; cookie auth plus the
+// Origin check, or a short-lived token in a header-capable fetch
+// client, are the two sound shapes. Never put a long-lived token in
+// the URL query string (it lands in logs).
+
+pub struct SseEvent {
+    pub event: str
+    pub id: str
+    pub data: str
+    // Reconnection delay from a `retry:` field, 0 when absent.
+    pub retry_ms: u64
+}
+
+pub const SSE_DEFAULT_MAX_EVENT_BYTES: u64 = 1048576
+pub const SSE_MAX_RETRY_MS: u64 = 3600000
+
+fn sse_valid_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 128 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= id.len() { break }
+        let b = id.byte(i)
+        let ok = (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+            || (b >= 48 && b <= 57) || b == 95 || b == 45 || b == 46
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Encode one SSE block. `event` may be empty (the client's default
+// "message" event); `id` may be empty (no id line). Data lines are
+// split on LF, CR and CRLF and each becomes its own `data:` line, so
+// arbitrary payload text round-trips through sse parsing unchanged
+// and cannot inject fields or events.
+pub fn sse_encode(event: str, id: str, data: str) -> Result<str, str> {
+    if !event.is_empty() && !valid_name(event) {
+        return .Err("invalid sse event name: ${event}")
+    }
+    if !id.is_empty() && !sse_valid_id(id) {
+        return .Err("invalid sse id")
+    }
+    let out = ""
+    if !id.is_empty() {
+        out.push("id: ${id}\n")
+    }
+    if !event.is_empty() {
+        out.push("event: ${event}\n")
+    }
+    // Split data into lines on \n, \r\n and lone \r.
+    let line = ""
+    let i: u64 = 0
+    loop {
+        if i >= data.len() { break }
+        let b = data.byte(i)
+        if b == 10 {
+            out.push("data: ${line}\n")
+            line = ""
+            i = i + 1
+        } else if b == 13 {
+            out.push("data: ${line}\n")
+            line = ""
+            i = i + 1
+            if i < data.len() && data.byte(i) == 10 {
+                i = i + 1
+            }
+        } else {
+            // Append one byte; slicing keeps UTF-8 sequences intact
+            // because only ASCII delimiters split the input.
+            line.push(data[i..i + 1])
+            i = i + 1
+        }
+    }
+    out.push("data: ${line}\n")
+    out.push("\n")
+    .Ok(out)
+}
+
+// Encode a hub envelope: SSE id is the envelope id (the resume
+// cursor), SSE event is the envelope event, data is the JSON wire
+// form. A client that reconnects with Last-Event-ID: <id> maps
+// directly onto Hub.resume's last_seen_id.
+pub fn sse_encode_envelope(e: Envelope) -> Result<str, str> {
+    if !valid_name(e.event) {
+        return .Err("invalid envelope event: ${e.event}")
+    }
+    sse_encode(e.event, "${e.id}", encode_envelope(e))
+}
+
+// Decode an SSE event back into an envelope, refusing an id or event
+// that disagrees with the envelope inside (a forged or corrupted
+// block must not pass as a different message).
+pub fn sse_parse_envelope(ev: SseEvent) -> Result<Envelope, str> {
+    let decoded = decode_envelope(ev.data)
+    let e = match decoded { .Ok(v) => v, .Err(m) => return .Err(m) }
+    if !ev.id.is_empty() && ev.id != "${e.id}" {
+        return .Err("sse id does not match envelope id")
+    }
+    if !ev.event.is_empty() && ev.event != e.event {
+        return .Err("sse event does not match envelope event")
+    }
+    .Ok(e)
+}
+
+// Heartbeat comment block: keeps proxies and clients from timing the
+// stream out without surfacing as an event.
+pub fn sse_heartbeat() -> str {
+    ": ping\n\n"
+}
+
+// A comment block with caller text. Control characters are refused:
+// a comment must never be able to terminate itself and inject fields.
+pub fn sse_comment(text: str) -> Result<str, str> {
+    if text.len() > 512 { return .Err("sse comment exceeds 512 bytes") }
+    let i: u64 = 0
+    loop {
+        if i >= text.len() { break }
+        let b = text.byte(i)
+        if b < 32 || b == 127 {
+            return .Err("control character in sse comment")
+        }
+        i = i + 1
+    }
+    .Ok(": ${text}\n\n")
+}
+
+// Reconnection delay hint for EventSource clients.
+pub fn sse_retry(retry_ms: u64) -> Result<str, str> {
+    if retry_ms > SSE_MAX_RETRY_MS {
+        return .Err("sse retry exceeds ${SSE_MAX_RETRY_MS} ms")
+    }
+    .Ok("retry: ${retry_ms}\n\n")
+}
+
+// ---------- incremental parser ----------
+
+// Streaming SSE parser: feed arbitrary chunks (a block may split
+// anywhere, including inside a line), get completed events back.
+// The buffered partial block is capped; a peer that never terminates
+// a block errors instead of growing memory. After an error the
+// parser is poisoned until reset.
+pub struct SseParser {
+    max_event_bytes: u64
+    buffer: str
+    poisoned: bool
+}
+
+pub fn SseParser.new(max_event_bytes: u64) -> SseParser {
+    let cap = if max_event_bytes == 0 {
+        SSE_DEFAULT_MAX_EVENT_BYTES
+    } else {
+        max_event_bytes
+    }
+    SseParser { max_event_bytes: cap, buffer: "", poisoned: false }
+}
+
+pub fn SseParser.reset(mut p: SseParser) {
+    p.buffer = ""
+    p.poisoned = false
+}
+
+pub fn SseParser.is_poisoned(p: SseParser) -> bool {
+    p.poisoned
+}
+
+fn sse_parse_block(block: str) -> Option<SseEvent> {
+    let event = ""
+    let id = ""
+    let data = ""
+    let has_data = false
+    let retry_ms: u64 = 0
+    for raw_line in block.lines() {
+        let line = raw_line.clone()
+        if line.ends_with("\r") {
+            line = line[0..line.len() - 1].clone()
+        }
+        if line.is_empty() || line.starts_with(":") {
+            continue
+        }
+        let colon = rt_find_byte(line, 58)
+        let field = line.clone()
+        let value = ""
+        if colon >= 0 {
+            field = line[0..colon.to_u64()].clone()
+            value = line[colon.to_u64() + 1..line.len()].clone()
+            if value.starts_with(" ") {
+                value = value[1..value.len()].clone()
+            }
+        }
+        if field == "data" {
+            if has_data { data.push("\n") }
+            data.push(value)
+            has_data = true
+        } else if field == "event" {
+            event = value.clone()
+        } else if field == "id" {
+            // Per spec an id containing NUL is ignored; our encoder
+            // never produces one, and a forged one is dropped here.
+            if !value.contains("\u{0}") {
+                id = value.clone()
+            }
+        } else if field == "retry" {
+            // Bounded parse: an unbounded digit run (block cap is
+            // 1 MiB) must not overflow the accumulator. Values past
+            // the retry cap are ignored, per spec leniency.
+            let parsed: u64 = 0
+            let digits = !value.is_empty() && value.len() <= 7
+            let i: u64 = 0
+            loop {
+                if i >= value.len() { break }
+                let b = value.byte(i)
+                if b < 48 || b > 57 {
+                    digits = false
+                    break
+                }
+                parsed = parsed * 10 + (b - 48).to_u64()
+                i = i + 1
+            }
+            if digits && parsed <= SSE_MAX_RETRY_MS {
+                retry_ms = parsed
+            }
+        }
+        // Unknown fields are ignored, per the SSE specification.
+    }
+    if !has_data && retry_ms == 0 {
+        return .None
+    }
+    .Some(SseEvent {
+        event: event,
+        id: id,
+        data: data,
+        retry_ms: retry_ms,
+    })
+}
+
+// Find the end of the first complete block: a blank line. Returns
+// (block_text, bytes_consumed) or ("", 0) when incomplete. Handles
+// LF, CRLF and CR line endings.
+fn sse_take_block(buffer: str) -> (str, u64) {
+    let i: u64 = 0
+    loop {
+        if i >= buffer.len() { break }
+        let b = buffer.byte(i)
+        if b == 10 {
+            // "\n\n" or "\r\n\n" handled by checking the next char.
+            if i + 1 < buffer.len() && buffer.byte(i + 1) == 10 {
+                return (buffer[0..i].clone(), i + 2)
+            }
+            if i + 2 < buffer.len() && buffer.byte(i + 1) == 13
+                && buffer.byte(i + 2) == 10 {
+                return (buffer[0..i].clone(), i + 3)
+            }
+        }
+        if b == 13 && i + 1 < buffer.len() && buffer.byte(i + 1) != 10 {
+            // Lone CR line ending: "\r\r" is a blank line.
+            if buffer.byte(i + 1) == 13 {
+                return (buffer[0..i].clone(), i + 2)
+            }
+        }
+        i = i + 1
+    }
+    ("", 0)
+}
+
+pub fn SseParser.push(mut p: SseParser, chunk: str) -> Result<Vec<SseEvent>, str> {
+    if p.poisoned {
+        return .Err("sse parser is poisoned; reset before reuse")
+    }
+    p.buffer.push(chunk)
+    let out = Vec.new<SseEvent>()
+    loop {
+        let taken = sse_take_block(p.buffer)
+        if taken.1 == 0 { break }
+        let block = taken.0
+        p.buffer = p.buffer[taken.1..p.buffer.len()].clone()
+        if block.len() > p.max_event_bytes {
+            p.poisoned = true
+            p.buffer = ""
+            return .Err("sse event exceeds cap of ${p.max_event_bytes} bytes")
+        }
+        let ev = sse_parse_block(block)
+        if ev is .Some(v) { out.push(v) }
+    }
+    // The cap bounds one event / the unterminated remainder, not a
+    // chunk carrying many complete small events.
+    if p.buffer.len() > p.max_event_bytes {
+        p.poisoned = true
+        p.buffer = ""
+        return .Err("sse event exceeds cap of ${p.max_event_bytes} bytes")
+    }
+    .Ok(out)
+}
+
+// ---------- response head / resume cursor ----------
+
+// Validate the Origin policy for an SSE response and return the
+// response head. Same policy as the WebSocket handshake: a non-empty
+// allowlist (browser deployment) requires an exact Origin match; an
+// empty allowlist refuses any Origin, so cookie auth can never be
+// ridden cross-site by accident. The caller still authenticates the
+// request before streaming. A matched Origin is echoed in
+// Access-Control-Allow-Origin (never "*": the stream is credentialed).
+pub fn sse_response_headers(origin: str, allowed_origins: Vec<str>) -> Result<str, str> {
+    for allowed in allowed_origins {
+        if !ws_valid_origin(allowed) {
+            return .Err("invalid allowed origin: ${allowed}")
+        }
+    }
+    if origin.is_empty() {
+        if !allowed_origins.is_empty() {
+            return .Err("missing Origin header")
+        }
+    } else {
+        if !ws_valid_origin(origin) {
+            return .Err("invalid Origin header")
+        }
+        if allowed_origins.is_empty() {
+            return .Err("Origin present but no origin allowlist configured")
+        }
+        if !ws_origin_allowed(origin, allowed_origins) {
+            return .Err("Origin not allowed: ${origin}")
+        }
+    }
+    let out = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n"
+    if !origin.is_empty() {
+        // Echo the normalized origin, not the raw header value:
+        // case/default-port variants that matched the allowlist
+        // must serialize exactly as the browser's origin does.
+        out.push(
+            "Access-Control-Allow-Origin: ${ws_normalize_origin(origin)}\r\n",
+        )
+        out.push("Access-Control-Allow-Credentials: true\r\n")
+        out.push("Vary: Origin\r\n")
+    }
+    out.push("\r\n")
+    .Ok(out)
+}
+
+// Extract the Last-Event-ID resume cursor from a request head.
+// Absent header reads as 0 (nothing seen). A duplicate, malformed or
+// non-numeric value is an error rather than a silent reset to 0,
+// which would replay the whole buffer at the client.
+//
+// Parser-differential hardening: only the head is scanned (a blank
+// line ends it — a "Last-Event-ID" in the body/trailing data is not
+// a header), obs-folded lines and control characters are refused,
+// and a header name that only matches after trimming whitespace
+// ("Last-Event-ID : 5", which some proxies accept and others drop)
+// is an error, never silently ignored. The value must be canonical
+// decimal (no leading zeros except "0" itself): EventSource sends
+// back exactly the id the server issued.
+pub fn sse_last_event_id(headers: str) -> Result<u64, str> {
+    if headers.len() > WS_MAX_HEAD_BYTES {
+        return .Err("request head exceeds ${WS_MAX_HEAD_BYTES} bytes")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= headers.len() { break }
+        let b = headers.byte(i)
+        if (b < 32 && b != 9 && b != 10 && b != 13) || b == 127 {
+            return .Err("control character in request head")
+        }
+        i = i + 1
+    }
+    let found = false
+    let value = ""
+    for raw_line in headers.lines() {
+        let line = raw_line.clone()
+        if line.ends_with("\r") {
+            line = line[0..line.len() - 1].clone()
+        }
+        if line.is_empty() { break }
+        if line.starts_with(" ") || line.starts_with("\t") {
+            return .Err("folded header in request head")
+        }
+        let colon = rt_find_byte(line, 58)
+        if colon <= 0 { continue }
+        let raw_name = line[0..colon.to_u64()].clone()
+        let name = std.text.ascii_lower_str(raw_name.clone())
+        if name.trim() != "last-event-id" { continue }
+        if name != "last-event-id" {
+            return .Err("invalid Last-Event-ID header name")
+        }
+        if found { return .Err("duplicate Last-Event-ID header") }
+        found = true
+        value = line[colon.to_u64() + 1..line.len()].trim()
+    }
+    if !found { return .Ok(0) }
+    if value.is_empty() || value.len() > 20 {
+        return .Err("invalid Last-Event-ID header")
+    }
+    if value.len() > 1 && value.starts_with("0") {
+        return .Err("invalid Last-Event-ID header")
+    }
+    let n: u64 = 0
+    let j: u64 = 0
+    loop {
+        if j >= value.len() { break }
+        let b = value.byte(j)
+        if b < 48 || b > 57 {
+            return .Err("invalid Last-Event-ID header")
+        }
+        let digit = (b - 48).to_u64()
+        if n > (18446744073709551615 - digit) / 10 {
+            return .Err("Last-Event-ID out of range")
+        }
+        n = n * 10 + digit
+        j = j + 1
+    }
+    .Ok(n)
+}
+
+// Bounded variant for reconnect handling: a cursor above the
+// highest envelope id the hub has issued (hub.last_envelope_id())
+// is spoofed or from a previous hub incarnation. Refusing it here
+// keeps it from being trusted as an ack_through cursor (which would
+// clear the whole inflight window) or a resume cursor that silently
+// skips missed replay; Hub.resume additionally treats a future
+// cursor as resync-from-buffer if one slips through.
+pub fn sse_last_event_id_bounded(headers: str, max_issued_id: u64) -> Result<u64, str> {
+    let parsed = sse_last_event_id(headers)
+    let n = match parsed {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if n > max_issued_id {
+        return .Err("Last-Event-ID ahead of issued envelopes")
+    }
+    .Ok(n)
+}

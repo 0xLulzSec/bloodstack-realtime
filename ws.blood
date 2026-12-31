@@ -32,6 +32,40 @@ pub const WS_MASK_FORBID: u64 = 2
 // Default payload cap when a caller passes max_payload 0: 1 MiB.
 pub const WS_DEFAULT_MAX_PAYLOAD: u64 = 1048576
 
+// Hard ceilings, whatever cap a caller asks for: a fat-fingered or
+// attacker-influenced limit must not become a memory-exhaustion
+// switch (the hub Config ceilings apply the same rule). A frame or
+// reassembled message above 16 MiB is refused; fragmentation is
+// capped at 65536 fragments and 128 interleaved control frames per
+// fragmented message.
+pub const WS_MAX_PAYLOAD_CEILING: u64 = 16777216
+pub const WS_MAX_FRAGMENTS_CEILING: u64 = 65536
+pub const WS_MAX_CONTROL_FRAMES_PER_FRAGMENT: u64 = 128
+// Default deadline for completing a fragmented message when the
+// caller feeds push_at a clock (WsReassembler.new).
+pub const WS_DEFAULT_FRAGMENT_TIMEOUT_MS: u64 = 30000
+
+fn ws_clamped_cap(requested: u64) -> u64 {
+    let cap = if requested == 0 {
+        WS_DEFAULT_MAX_PAYLOAD
+    } else {
+        requested
+    }
+    if cap > WS_MAX_PAYLOAD_CEILING {
+        WS_MAX_PAYLOAD_CEILING
+    } else {
+        cap
+    }
+}
+
+// Largest wire size of one frame under a payload cap (header +
+// masking key + payload): the bound a caller must enforce on its
+// receive buffer before decoding, so a peer that never completes a
+// frame cannot grow the buffer without limit.
+pub fn ws_max_frame_bytes(max_payload: u64) -> u64 {
+    ws_clamped_cap(max_payload) + 14
+}
+
 pub fn ws_opcode_name(opcode: u64) -> str {
     if opcode == 0 { "continuation" }
     else if opcode == 1 { "text" }
@@ -87,6 +121,27 @@ pub fn ws_apply_mask(payload: Vec<u8>, mask_key: Vec<u8>) -> Result<Vec<u8>, str
     loop {
         if i >= payload.len() { break }
         out.push((payload[i].to_u64() ^ mask_key[i % 4].to_u64()).to_u8())
+        i = i + 1
+    }
+    .Ok(out)
+}
+
+// Derive a client masking key from caller-supplied CSPRNG entropy
+// (at least 16 bytes). RFC 6455 requires a fresh, unpredictable key
+// per frame: draw new entropy for every frame, never reuse a key,
+// and never hard-code one — a fixed key defeats the cache-poisoning
+// protection masking exists for. The hub/codec is deterministic and
+// has no RNG, so entropy quality is the caller's responsibility.
+pub fn ws_mask_key_from_entropy(entropy: Vec<u8>) -> Result<Vec<u8>, str> {
+    if entropy.len() < 16 {
+        return .Err("mask key entropy must be at least 16 bytes")
+    }
+    let digest = std.crypto.sha256(entropy.view_of())
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        out.push(digest[i])
         i = i + 1
     }
     .Ok(out)
@@ -241,7 +296,7 @@ fn ws_error(message: str) -> WsDecoded {
 // WS_MASK_ANY, WS_MASK_REQUIRE (server reading client frames) or
 // WS_MASK_FORBID (client reading server frames).
 pub fn ws_decode_frame(data: Vec<u8>, max_payload: u64, mask_mode: u64) -> WsDecoded {
-    let cap = if max_payload == 0 { WS_DEFAULT_MAX_PAYLOAD } else { max_payload }
+    let cap = ws_clamped_cap(max_payload)
     if data.len() < 2 { return ws_incomplete() }
     let b0 = data[0].to_u64()
     let b1 = data[1].to_u64()
@@ -357,25 +412,97 @@ pub fn ws_frame_text(frame: WsFrame) -> Result<str, str> {
 
 // ---------- fragmentation reassembly ----------
 
+pub const WS_DEFAULT_MAX_FRAGMENTS: u64 = 1024
+
 pub struct WsReassembler {
     max_message_bytes: u64
+    max_fragments: u64
+    fragment_timeout_ms: u64
     active: bool
     opcode: u64
     payload: Vec<u8>
+    fragments: u64
+    control_frames: u64
+    started_at_ms: u64
+    started: bool
+    poisoned: bool
 }
 
+// Default limits: 1 MiB message (or the given cap, clamped to the
+// 16 MiB ceiling), 1024 fragments, and a 30 s fragment deadline
+// enforced by push_at. push() has no clock and cannot enforce the
+// deadline — feed push_at in any real transport.
 pub fn WsReassembler.new(max_message_bytes: u64) -> WsReassembler {
-    let cap = if max_message_bytes == 0 { WS_DEFAULT_MAX_PAYLOAD } else { max_message_bytes }
+    WsReassembler.new_limited(
+        max_message_bytes, 0, WS_DEFAULT_FRAGMENT_TIMEOUT_MS,
+    )
+}
+
+// Full limits: message byte cap, fragment-count cap (a 1-byte-
+// fragment slowloris hits this long before the byte cap), and a
+// fragment deadline enforced by push_at (0 = explicitly no
+// deadline). Zero byte/fragment caps select the defaults (1 MiB,
+// 1024); caps above the hard ceilings are clamped, never honored.
+pub fn WsReassembler.new_limited(max_message_bytes: u64, max_fragments: u64, fragment_timeout_ms: u64) -> WsReassembler {
+    let cap = ws_clamped_cap(max_message_bytes)
+    let frags = if max_fragments == 0 {
+        WS_DEFAULT_MAX_FRAGMENTS
+    } else if max_fragments > WS_MAX_FRAGMENTS_CEILING {
+        WS_MAX_FRAGMENTS_CEILING
+    } else {
+        max_fragments
+    }
     WsReassembler {
         max_message_bytes: cap,
+        max_fragments: frags,
+        fragment_timeout_ms: fragment_timeout_ms,
         active: false,
         opcode: 0,
         payload: Vec.new<u8>(),
+        fragments: 0,
+        control_frames: 0,
+        started_at_ms: 0,
+        started: false,
+        poisoned: false,
     }
 }
 
 pub fn WsReassembler.in_fragment(r: WsReassembler) -> bool {
     r.active
+}
+
+pub fn WsReassembler.is_poisoned(r: WsReassembler) -> bool {
+    r.poisoned
+}
+
+pub fn WsReassembler.buffered_bytes(r: WsReassembler) -> u64 {
+    r.payload.len()
+}
+
+// Clear all state including the poison flag. Only reuse a poisoned
+// reassembler after reset, and only on a fresh connection: a
+// protocol error means the peer's framing can no longer be trusted.
+pub fn WsReassembler.reset(mut r: WsReassembler) {
+    r.active = false
+    r.opcode = 0
+    r.payload = Vec.new<u8>()
+    r.fragments = 0
+    r.control_frames = 0
+    r.started_at_ms = 0
+    r.started = false
+    r.poisoned = false
+}
+
+priv fn WsReassembler.fail(mut r: WsReassembler, message: str) -> Result<Option<WsMessage>, str> {
+    r.active = false
+    r.opcode = 0
+    r.payload = Vec.new<u8>()
+    r.fragments = 0
+    r.control_frames = 0
+    r.started_at_ms = 0
+    r.started = false
+    r.poisoned = true
+    .Err(message.clone())
 }
 
 fn ws_finish_message(opcode: u64, payload: Vec<u8>) -> Result<WsMessage, str> {
@@ -397,25 +524,74 @@ fn ws_finish_message(opcode: u64, payload: Vec<u8>) -> Result<WsMessage, str> {
 // a protocol violation: continuation without a start, a new data frame
 // mid-fragment, or a message over the byte cap.
 pub fn WsReassembler.push(mut r: WsReassembler, frame: WsFrame) -> Result<Option<WsMessage>, str> {
+    r.push_at(frame, 0)
+}
+
+// Feed one decoded frame at time `now_ms` (0 = no clock; the
+// fragment deadline is then unenforced). Frames are re-validated
+// here rather than trusted: a hand-built WsFrame with an unknown
+// opcode, a fragmented or oversized control frame, or a bad close
+// payload is refused exactly as the wire decoder would refuse it.
+// Any error poisons the reassembler and drops buffered payload:
+// further pushes fail until reset, so a caller cannot accidentally
+// keep assembling a message across a protocol violation.
+pub fn WsReassembler.push_at(mut r: WsReassembler, frame: WsFrame, now_ms: u64) -> Result<Option<WsMessage>, str> {
+    if r.poisoned {
+        return .Err("reassembler is poisoned; reset before reuse")
+    }
+    if !ws_valid_opcode(frame.opcode) {
+        return r.fail("unknown websocket opcode: ${frame.opcode}")
+    }
+    if r.active && r.fragment_timeout_ms > 0 && now_ms > 0
+        && r.started
+        && now_ms > r.started_at_ms
+        && now_ms - r.started_at_ms > r.fragment_timeout_ms {
+        return r.fail("fragmented message exceeded its deadline")
+    }
     if ws_is_control(frame.opcode) {
+        if r.active {
+            // Interleaved control frames are legal but unbounded
+            // ping/pong interleave inside one fragmented message is
+            // a CPU/pong-amplification flood that also keeps the
+            // fragment (and its buffer) alive: cap it.
+            r.control_frames = r.control_frames + 1
+            if r.control_frames
+                > WS_MAX_CONTROL_FRAMES_PER_FRAGMENT {
+                return r.fail(
+                    "too many control frames in fragmented message",
+                )
+            }
+        }
+        if !frame.fin {
+            return r.fail("control frames must not be fragmented")
+        }
+        if frame.payload.len() > 125 {
+            return r.fail("control frame payload exceeds 125 bytes")
+        }
         if frame.opcode == WS_OP_CLOSE {
             let parsed = ws_parse_close(frame.payload)
             match parsed {
                 .Ok(_) => {},
-                .Err(m) => return .Err(m),
+                .Err(m) => return r.fail(m),
             }
         }
         let msg_r = ws_finish_message(frame.opcode, frame.payload)
         match msg_r {
             .Ok(msg) => return .Ok(.Some(msg)),
-            .Err(m) => return .Err(m),
+            .Err(m) => return r.fail(m),
         }
     }
     if frame.opcode == WS_OP_CONTINUATION {
-        if !r.active { return .Err("continuation frame without a fragmented message") }
-        if r.payload.len() + frame.payload.len() > r.max_message_bytes {
-            return .Err("message exceeds cap of ${r.max_message_bytes} bytes")
+        if !r.active {
+            return r.fail("continuation frame without a fragmented message")
         }
+        if r.fragments + 1 > r.max_fragments {
+            return r.fail("message exceeds fragment cap of ${r.max_fragments}")
+        }
+        if r.payload.len() + frame.payload.len() > r.max_message_bytes {
+            return r.fail("message exceeds cap of ${r.max_message_bytes} bytes")
+        }
+        r.fragments = r.fragments + 1
         for b in frame.payload { r.payload.push(b) }
         if !frame.fin { return .Ok(.None) }
         let opcode = r.opcode
@@ -423,26 +599,39 @@ pub fn WsReassembler.push(mut r: WsReassembler, frame: WsFrame) -> Result<Option
         r.active = false
         r.opcode = 0
         r.payload = Vec.new<u8>()
+        r.fragments = 0
+        r.control_frames = 0
+        r.started_at_ms = 0
+        r.started = false
         let msg_r = ws_finish_message(opcode, payload)
         match msg_r {
             .Ok(msg) => .Ok(.Some(msg)),
-            .Err(m) => .Err(m),
+            .Err(m) => r.fail(m),
         }
     } else {
-        if r.active { return .Err("new data frame during a fragmented message") }
+        if r.active {
+            return r.fail("new data frame during a fragmented message")
+        }
         if frame.payload.len() > r.max_message_bytes {
-            return .Err("message exceeds cap of ${r.max_message_bytes} bytes")
+            return r.fail("message exceeds cap of ${r.max_message_bytes} bytes")
         }
         if frame.fin {
             let msg_r = ws_finish_message(frame.opcode, frame.payload)
             match msg_r {
                 .Ok(msg) => .Ok(.Some(msg)),
-                .Err(m) => .Err(m),
+                .Err(m) => r.fail(m),
             }
         } else {
+            if r.max_fragments < 1 {
+                return r.fail("message exceeds fragment cap of ${r.max_fragments}")
+            }
             r.active = true
             r.opcode = frame.opcode
             r.payload = frame.payload.clone()
+            r.fragments = 1
+            r.control_frames = 0
+            r.started_at_ms = now_ms
+            r.started = now_ms > 0
             .Ok(.None)
         }
     }
@@ -666,7 +855,11 @@ pub fn ws_valid_host(host: str) -> bool {
 
 // Host allowlist: entries are host or host:port. An entry without a
 // port matches that hostname on any port; an entry with a port must
-// match exactly. Comparison is case-insensitive.
+// match exactly. Comparison is case-insensitive. An empty allowlist
+// accepts any syntactically valid Host in the legacy entry point
+// (virtual-host routing is then the caller's problem — DNS-rebinding
+// and Host-confusion included); ws_check_upgrade_request_strict
+// refuses an empty allowlist instead.
 fn ws_host_allowed(host: str, allowed_hosts: Vec<str>) -> bool {
     if allowed_hosts.is_empty() { return true }
     let got = ws_split_host_port(host)
@@ -726,6 +919,22 @@ fn ws_header_has_token(value: str, token: str) -> bool {
 // The caller still authenticates the request (cookie/Bearer from the
 // raw head) and only then connects the verified Principal.
 pub fn ws_check_upgrade_request(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<WsUpgrade, str> {
+    ws_check_upgrade_impl(headers, allowed_origins, allowed_hosts, false)
+}
+
+// Fail-closed variant: an empty allowed_hosts is refused outright
+// instead of accepting any Host. Use this whenever the hub is
+// reachable under more than one name (or by IP), so a rebound or
+// spoofed Host cannot route a handshake into the wrong virtual host
+// / tenant. Origin semantics are unchanged.
+pub fn ws_check_upgrade_request_strict(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>) -> Result<WsUpgrade, str> {
+    ws_check_upgrade_impl(headers, allowed_origins, allowed_hosts, true)
+}
+
+fn ws_check_upgrade_impl(headers: str, allowed_origins: Vec<str>, allowed_hosts: Vec<str>, require_host_allowlist: bool) -> Result<WsUpgrade, str> {
+    if require_host_allowlist && allowed_hosts.is_empty() {
+        return .Err("no host allowlist configured")
+    }
     for allowed in allowed_origins {
         if !ws_valid_origin(allowed) {
             return .Err("invalid allowed origin: ${allowed}")
@@ -755,6 +964,14 @@ pub fn ws_check_upgrade_request(headers: str, allowed_origins: Vec<str>, allowed
         return .Err("websocket handshake must be a GET")
     }
     if !request[1].starts_with("/") {
+        return .Err("invalid request path")
+    }
+    // Ambiguous path forms must not reach caller routing/authz,
+    // where a proxy may normalize them differently: "//host" is
+    // scheme-relative, backslash is a separator on some stacks,
+    // and a fragment never belongs in a request target.
+    if request[1].starts_with("//") || request[1].contains("\\")
+        || request[1].contains("#") {
         return .Err("invalid request path")
     }
     if request[2] != "HTTP/1.1" {
@@ -799,11 +1016,25 @@ pub fn ws_check_upgrade_request(headers: str, allowed_origins: Vec<str>, allowed
             return .Err("malformed handshake header name")
         }
         let value = line[colon.to_u64() + 1..line.len()].trim()
+        // Sec-WebSocket-Extensions is deliberately not negotiated:
+        // an offer (e.g. permessage-deflate, which browsers send by
+        // default) is ignored, the 101 response carries no extension
+        // header, and any RSV-bit (compressed) frame is then refused
+        // by the decoder. Never add an extension response or a
+        // decompressor without a decompressed-size cap at or below
+        // the reassembler message cap — that is the compression-bomb
+        // surface, and it stays closed here.
+        // Cookie/Authorization are critical too: the caller
+        // authenticates from this same head, and a duplicate lets
+        // two parsers (proxy vs app) disagree on whose credential
+        // it is. Same for Sec-WebSocket-Extensions negotiation.
         let critical = name == "host" || name == "origin"
             || name == "upgrade" || name == "connection"
             || name == "sec-websocket-key"
             || name == "sec-websocket-version"
             || name == "sec-websocket-protocol"
+            || name == "sec-websocket-extensions"
+            || name == "cookie" || name == "authorization"
         if critical {
             if rt_contains_str(seen, name) {
                 return .Err("duplicate handshake header: ${name}")
