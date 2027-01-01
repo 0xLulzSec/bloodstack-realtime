@@ -144,7 +144,11 @@ pub fn parse_status(s: str) -> Result<PresenceStatus, str> {
 //                          under require_tenant_scoped_principals).
 //                          Wildcard lookalikes (send:acme:*,
 //                          send:**, send:acme:budi:extra) are
-//                          malformed and refused, never dead grants
+//                          malformed and refused, never dead grants;
+//                          a tenant-bound grant naming a tenant
+//                          other than the principal's own is likewise
+//                          refused at connect (it could never
+//                          authorize a DM, only look like one)
 //   broadcast:*            broadcast_except to every connection
 //
 // Mint tenant-scoped grants in the auth layer (e.g. join:acme:*,
@@ -281,6 +285,12 @@ pub fn pattern_covers(grant: str, requested: str) -> bool {
 
 fn rt_scopes_allow(scopes: Vec<str>, kind: str, check: str) -> bool {
     for scope in scopes {
+        // A malformed scope authorizes nobody, here exactly as at
+        // connect: the public predicates below take an unvalidated
+        // principal, so without this gate a grammar the hub refuses
+        // (join:chat:, send:acme.evil:budi) still read as a grant in
+        // a caller's pre-check (differential r10).
+        if !valid_scope(scope) { continue }
         let parts = rt_scope_parts(scope)
         if parts.0 != kind { continue }
         let value = parts.1
@@ -307,8 +317,11 @@ fn rt_scopes_allow(scopes: Vec<str>, kind: str, check: str) -> bool {
 
 // Authorization predicates over a principal's scopes, for callers that
 // want to pre-check (the hub re-checks on every operation regardless).
+// They mirror connect/operation validation: a malformed scope, or a
+// malformed room/user target the hub would refuse outright, is never
+// authorized here either.
 pub fn principal_can_join(p: Principal, room: str) -> bool {
-    rt_scopes_allow(p.scopes, "join", room)
+    valid_name(room) && rt_scopes_allow(p.scopes, "join", room)
 }
 
 pub fn principal_can_subscribe(p: Principal, pattern: str) -> bool {
@@ -327,8 +340,15 @@ pub fn principal_can_send(p: Principal, user: str) -> bool {
     // tenant-bound grant never matches a user literally named
     // "<tenant>:<user>", and another tenant's bound grant matches
     // nobody here. The hub additionally binds the target
-    // connection's tenant at send_to_from time.
+    // connection's tenant at send_to_from time. Grammar is gated
+    // exactly as at connect: a dotted/colon tenant's bound spelling
+    // (send:acme.evil:budi, send:acme:evil:budi) is malformed and
+    // authorizes nobody, even though the string happens to equal
+    // "<tenant>:<user>" for that principal (differential r10), and
+    // an invalid target user is refused even under send:*.
+    if !rt_valid_user(user) { return false }
     for scope in p.scopes {
+        if !valid_scope(scope) { continue }
         let parts = rt_scope_parts(scope)
         if parts.0 != "send" { continue }
         let value = parts.1
@@ -355,6 +375,9 @@ pub fn principal_can_send(p: Principal, user: str) -> bool {
 // strict tenant mode refuses it at connect as unbound).
 fn rt_send_scope_allows(scopes: Vec<str>, sender_tenant: str, target_tenant: str, target_user: str) -> bool {
     for scope in scopes {
+        // Connect already refused malformed scopes; gate again so
+        // no future scope-insertion path can revive a dead grammar.
+        if !valid_scope(scope) { continue }
         let parts = rt_scope_parts(scope)
         if parts.0 != "send" { continue }
         let value = parts.1
@@ -471,6 +494,26 @@ fn rt_validate_principal(p: Principal, now_ms: u64) -> Result<bool, str> {
     if p.scopes.len() > 64 { return .Err("too many scopes") }
     for scope in p.scopes {
         if !valid_scope(scope) { return .Err("invalid scope: ${scope}") }
+        // A tenant-bound send grant naming another tenant (or any
+        // tenant, for an untenanted principal) can never authorize
+        // a DM: rt_send_scope_allows binds both the named tenant
+        // and the target to the sender's own tenant. It reads as a
+        // cross-tenant DM grant yet is a dead grant, so refuse it
+        // at connect like the wildcard lookalikes instead of
+        // silently minting a typo. (join/subscribe/publish prefixes
+        // for another tenant do authorize in non-strict mode; only
+        // this send spelling is dead.) Cross-tenant DMs are the
+        // explicit send:* grant, refused in strict tenant mode.
+        let parts = rt_scope_parts(scope)
+        if parts.0 == "send" {
+            let colon = rt_find_byte(parts.1, 58)
+            if colon >= 0
+                && parts.1[0..colon.to_u64()] != p.tenant {
+                return .Err(
+                    "send scope tenant does not match principal tenant: ${scope}",
+                )
+            }
+        }
     }
     if p.expires_at_ms > 0 && now_ms >= p.expires_at_ms {
         return .Err("principal expired")

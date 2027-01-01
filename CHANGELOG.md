@@ -7,7 +7,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ### Security
 
-- Audit residual fixes (153 tests): replay recipients are now also
+- Audit residual fixes (162 tests): replay recipients are now also
   session-bound, so a DM targeted at one device cannot be collected
   on resume by another device/session of the same user; plain
   `send_to_user` and the other user-only views/actions
@@ -26,7 +26,84 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   single-use token on a post-auth capacity failure (retry once a
   slot frees), and a partial room/subscription restore sets
   `resync_required`. CI is pinned (checkout by 40-char SHA,
-  ubuntu-24.04, Blood 0.0.28 by SHA-256) and runs `ci-smoke.sh`.
+  ubuntu-24.04, Blood 0.0.28 by SHA-256) and runs `ci-smoke.sh`. Wildcard SSE origin/host allowlist entries (`*`, subdomain wildcards) are refused fail-closed and never match-all, with an adversarial regression test also proving a tenant-bound subscribe/publish grant cannot be widened by `#`/`*` into another tenant; the README test count is corrected to the verified total.
+  Integration with current `main` restores its differential
+  r9-r11 security behaviour and tests that the hardening snapshot
+  had overwritten: tenant-bound `send:` grants naming another
+  tenant are refused at connect, the public authorization
+  predicates refuse malformed scope grammar and malformed targets,
+  WS/SSE request heads refuse body-framing headers, HTAB and
+  dot-segment/percent-encoded paths, the SSE idle clock is armed
+  by the first presented clock and reaps partial blocks too, and
+  per-tenant correlation-id suppression is pinned. Test-name
+  superset of `main` verified (162 >= 152).
+
+- Differential review r11 (residual, auth/origin lane): the WS
+  upgrade and SSE request-head validators now refuse body-framing
+  headers — a nonzero or duplicate `Content-Length`, any
+  `Transfer-Encoding`, and any `Expect` — since both GETs are
+  bodyless and framing bytes after the blank line are a request
+  body to one parser and WebSocket frames / a smuggled pipelined
+  request to another (request-smuggling desync on a cookie-bearing
+  connection); a single canonical `Content-Length: 0` stays
+  accepted. An HTAB in the request target is refused on both
+  transports (a request-line separator to some parsers, exempted
+  from the head control check for header OWS), and the SSE head
+  refuses a `Connection` header naming the Upgrade token (half an
+  upgrade is the same upgrade-confusion shape as the already-
+  refused `Upgrade` header; duplicate `Connection` is critical
+  there too). 2 negative tests (150 total).
+
+- Differential review r11 (continued, auth/origin lane):
+  duplicate suppression is keyed per (tenant, user), not per user
+  alone — a same-named user in another tenant (even under
+  `require_tenant_scoped_principals`) could burn and probe for a
+  tenant's predictable sequential `correlation_id`s ("msg-1") and
+  refuse its legitimate sends as duplicates. The WS upgrade and
+  SSE request-head validators now also refuse dot-segment and
+  percent-encoded-separator/dot request paths
+  (`/public/../private`, `/public/%2e%2e/private`,
+  `/events/%2fadmin`, `/events/%5cadmin`, `/..;x`, encoded NUL),
+  which some stacks decode before routing and others only after
+  an authz path-prefix check; ordinary percent-encoding, dotted
+  names, and such sequences inside the query string stay
+  accepted. 2 negative tests (152 total).
+
+- Differential review r10 (residual): the public pre-check
+  predicates (`principal_can_join/subscribe/publish/send/broadcast`)
+  now gate scope grammar exactly as connect does — a malformed
+  scope authorizes nobody there either. Previously a dotted/colon
+  tenant's bound spelling (`send:acme.evil:budi`,
+  `send:acme:evil:budi`, refused at connect because the tenant
+  prefix must be one segment) still read as a grant in
+  `principal_can_send` since it string-equals `<tenant>:<user>`,
+  `join:chat:` authorized joining `chat:`, and `send:*` authorized
+  an empty/invalid target user; the bare `send:<user>` form for a
+  dotted tenant still works. `SseParser` idle deadline is pinned
+  as not empty-buffer-only: silence holding a partial block is
+  reaped by the earlier of the idle/partial deadlines, arming via
+  `expire_idle` ends legacy clockless use (mixing fails closed),
+  and a regressed `expire_idle` after an `expire_partial` probe
+  arms at the clamped high-water clock. 2 negative tests
+  (148 total).
+
+- Differential review r9 (residual): a tenant-bound
+  `send:<tenant>:<user>` grant naming a tenant other than the
+  principal's own (or any tenant for an untenanted principal) is
+  refused at connect/resume — it could never authorize a DM
+  (both the named tenant and the target bind to the sender's
+  tenant) yet read as a cross-tenant DM grant, the same dead-grant
+  class as the r8 wildcard lookalikes; `send:*` stays the one
+  explicit cross-tenant spelling in non-strict mode. `SseParser`
+  idle clock now arms at the first presented clock (chunk, empty
+  tick, or `expire_idle` check), so a peer silent from connect —
+  which previously never started the idle deadline and could
+  never be reaped by `expire_idle` — is bounded from connect time
+  once the transport presents it; later empty ticks and expiry
+  checks still do not count as activity, and `expire_partial`
+  deliberately does not arm (a partial-deadline probe must not
+  stamp activity and break a clockless stream). 2 negative tests
+  (146 total).
 
 ### Security
 

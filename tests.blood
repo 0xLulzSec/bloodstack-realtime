@@ -2529,3 +2529,129 @@ test "fix07 resume partial restore signals resync" {
         assert v.resync_required
     }
 }
+
+test "security send tenant-bound grant for other tenant refused at connect" {
+    // Differential r9: send:<tenant>:<user> authorizes only when
+    // <tenant> is the sender's own tenant, so a grant naming
+    // another tenant (or any tenant for an untenanted principal)
+    // is dead yet reads as a cross-tenant DM grant. Connect (and
+    // resume validation, same path) refuses it; the explicit
+    // cross-tenant spelling stays send:* in non-strict mode.
+    let hub = Hub.new()
+    assert hub.connect(
+        r7_p("ana", "s-r9-globex", "globex", ["send:acme:budi"]), 0,
+    ) is .Err(_)
+    assert hub.connect(
+        r7_p("ana", "s-r9-untenanted", "", ["send:acme:budi"]), 0,
+    ) is .Err(_)
+    // Own-tenant bound, bare, and explicit global forms connect.
+    assert hub.connect(
+        r7_p("ana", "s-r9-acme", "acme", ["send:acme:budi"]), 0,
+    ) is .Ok(_)
+    assert hub.connect(
+        r7_p("citra", "s-r9-bare", "globex", ["send:budi"]), 0,
+    ) is .Ok(_)
+    assert hub.connect(
+        r7_p("dedi", "s-r9-star", "globex", ["send:*"]), 0,
+    ) is .Ok(_)
+    // Grammar alone stays tenant-agnostic; binding is relative to
+    // the principal, and the predicate already denied it.
+    assert valid_scope("send:acme:budi")
+    assert !principal_can_send(
+        r7_p("ana", "s-r9-pred", "globex", ["send:acme:budi"]),
+        "budi",
+    )
+    // A dotted tenant cannot use the bound spelling (prefix would
+    // be another tenant's name); that grant is refused too, while
+    // the bare form for the same principal still connects.
+    assert hub.connect(
+        r7_p("ema", "s-r9-dotted", "acme.evil", ["send:acme:budi"]), 0,
+    ) is .Err(_)
+    assert hub.connect(
+        r7_p("ema", "s-r9-dotted-bare", "acme.evil", ["send:budi"]), 0,
+    ) is .Ok(_)
+}
+
+test "security predicates refuse malformed scope grammar" {
+    // Differential r10: the public pre-check predicates took an
+    // unvalidated principal and authorized grammars connect
+    // refuses. A dotted/colon tenant's bound spelling equals
+    // "<tenant>:<user>" as a string yet is malformed (tenant
+    // prefix must be one segment); it must authorize nobody in
+    // the predicate either, while the bare form still works.
+    assert !valid_scope("send:acme.evil:budi")
+    assert !principal_can_send(
+        r7_p("ana", "s-r10-dotted", "acme.evil", ["send:acme.evil:budi"]),
+        "budi",
+    )
+    assert principal_can_send(
+        r7_p("ana", "s-r10-dotted-bare", "acme.evil", ["send:budi"]),
+        "budi",
+    )
+    assert !valid_scope("send:acme:evil:budi")
+    assert !principal_can_send(
+        r7_p("ana", "s-r10-colon", "acme:evil", ["send:acme:evil:budi"]),
+        "budi",
+    )
+    // Invalid target user is refused even under the explicit
+    // global grant, and a bare grant naming one authorizes nobody.
+    assert !principal_can_send(
+        r7_p("ana", "s-r10-star", "acme", ["send:*"]), "",
+    )
+    assert !principal_can_send(
+        r7_p("ana", "s-r10-star2", "acme", ["send:*"]), "budi ",
+    )
+    assert !principal_can_send(
+        r7_p("ana", "s-r10-bare-bad", "acme", ["send:budi "]), "budi ",
+    )
+    // Same class for join: malformed grant or malformed room.
+    assert !principal_can_join(
+        r7_p("ana", "s-r10-join-bad", "acme", ["join:chat:"]), "chat:",
+    )
+    assert !principal_can_join(
+        r7_p("ana", "s-r10-join-star", "acme", ["join:*"]), "",
+    )
+    assert !principal_can_join(
+        r7_p("ana", "s-r10-join-star2", "acme", ["join:*"]), "chat::42",
+    )
+    assert principal_can_join(
+        r7_p("ana", "s-r10-join-ok", "acme", ["join:chat:*"]), "chat:42",
+    )
+    // Subscribe/publish/broadcast already gated via pattern/topic
+    // validation; pin them so the class stays closed.
+    assert !principal_can_subscribe(
+        r7_p("ana", "s-r10-sub", "acme", ["subscribe:chat.#.x"]),
+        "chat.#.x",
+    )
+    assert !principal_can_publish(
+        r7_p("ana", "s-r10-pub", "acme", ["publish:chat.#.x"]), "chat.x",
+    )
+    assert !principal_can_broadcast(
+        r7_p("ana", "s-r10-bc", "acme", ["broadcast:*:x"]),
+    )
+}
+
+test "security correlation id duplicate suppression is per tenant" {
+    // Duplicate suppression keyed by user alone let a same-named
+    // user in another tenant burn (and probe for) this tenant's
+    // predictable sequential client ids, even in strict mode.
+    let cfg = default_config()
+    cfg.require_tenant_scoped_principals = true
+    let hub = Hub.with_config(cfg)
+    let a = t_id(hub.connect(principal_in_tenant(
+        principal_with_scopes(principal("ana", "s-r11-acme"),
+            ["publish:acme.#", "subscribe:acme.#"]), "acme"), 0))
+    let g = t_id(hub.connect(principal_in_tenant(
+        principal_with_scopes(principal("ana", "s-r11-globex"),
+            ["publish:globex.#", "subscribe:globex.#"]), "globex"), 0))
+    assert a > 0 && g > 0
+    let msg = envelope_with_correlation(envelope("m", "hi"), "msg-1")
+    assert hub.publish_from(a, "acme.x", msg, 0) is .Ok(_)
+    // Same user name, other tenant, same client id: a different
+    // message, not a duplicate.
+    assert hub.publish_from(g, "globex.x", msg, 0) is .Ok(_)
+    // Same (tenant, user) retry is still a duplicate on every
+    // client send path shape.
+    assert hub.publish_from(a, "acme.x", msg, 0) is .Err(_)
+    assert hub.publish_from(g, "globex.x", msg, 0) is .Err(_)
+}

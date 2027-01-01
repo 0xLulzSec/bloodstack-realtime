@@ -496,3 +496,196 @@ test "fix05 bare cr in sse heads refused" {
     assert id_r is .Ok(_)
     if id_r is .Ok(v) { assert v == 7 }
 }
+
+test "security sse wildcard origin and host fail closed" {
+    // Wildcard allowlist entries are invalid, never match-all: a
+    // credentialed SSE stream must not open to any origin/host (and
+    // thereby any tenant/channel behind it) because an operator
+    // wrote "*" or a subdomain wildcard.
+    let wild_origins: Vec<str> = [
+        "*", "https://*", "https://*.example.com",
+        "https://app.example.com:*", "*.example.com",
+    ]
+    for wild in wild_origins {
+        assert !ws_valid_origin(wild)
+        assert !ws_origin_allowed("https://evil.example.com", [wild.clone()])
+        assert sse_response_headers(
+            "https://app.example.com", [wild.clone()],
+        ) is .Err(_)
+        // A wildcard entry poisons a mixed allowlist, not ignored.
+        assert sse_response_headers(
+            "https://app.example.com",
+            ["https://app.example.com", wild.clone()],
+        ) is .Err(_)
+    }
+    // Wildcard Origin header values never match an exact allowlist.
+    let allowed: Vec<str> = ["https://app.example.com"]
+    for wild in ["*", "https://*", "https://*.example.com"] {
+        assert sse_response_headers(wild, allowed) is .Err(_)
+    }
+    // Positive edge: exact origin still works and ACAO is never "*".
+    let head = s_ok(sse_response_headers("https://app.example.com", allowed))
+    assert head.contains(
+        "Access-Control-Allow-Origin: https://app.example.com\r\n",
+    )
+    assert !head.contains("Access-Control-Allow-Origin: *")
+    // Request-head parity: wildcard allowed hosts/origins and
+    // wildcard Host/Origin headers are all refused fail-closed.
+    let hosts: Vec<str> = ["api.example.com"]
+    let good = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\n\r\n"
+    assert sse_check_request_head_strict(good, allowed, hosts) is .Ok(_)
+    for wild_host in ["*", "*.example.com", "api.*.example.com"] {
+        assert !ws_valid_host(wild_host)
+        assert sse_check_request_head_strict(
+            good, allowed, [wild_host.clone()],
+        ) is .Err(_)
+        assert sse_check_request_head_strict(
+            good, allowed, ["api.example.com", wild_host.clone()],
+        ) is .Err(_)
+    }
+    for wild in wild_origins {
+        assert sse_check_request_head_strict(
+            good, [wild.clone()], hosts,
+        ) is .Err(_)
+    }
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: *\r\nOrigin: https://app.example.com\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: *.example.com\r\nOrigin: https://app.example.com\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: *\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    // Tenant/channel side: a tenant-bound subscribe/publish grant
+    // cannot be widened by a wildcard pattern into another tenant,
+    // and wildcard grants themselves are not tenant-bound (strict
+    // tenant mode refuses them at connect).
+    let bound = principal_in_tenant(principal_with_scopes(
+        principal("ana", "sess-wildcard"),
+        ["subscribe:acme.#", "publish:acme.#"],
+    ), "acme")
+    assert principal_tenant_scopes_bound(bound)
+    assert principal_can_subscribe(bound, "acme.chat.messages")
+    assert !principal_can_subscribe(bound, "#")
+    assert !principal_can_subscribe(bound, "*")
+    assert !principal_can_subscribe(bound, "*.chat.messages")
+    assert !principal_can_subscribe(bound, "globex.#")
+    assert !principal_can_subscribe(bound, "acme2.#")
+    assert !principal_can_publish(bound, "globex.chat")
+    assert !pattern_covers("acme.#", "#")
+    assert !pattern_covers("acme.#", "*")
+    assert !pattern_covers("acme.*", "*.messages")
+    for wild_scope in ["subscribe:#", "subscribe:*", "subscribe:*.#"] {
+        let unbound = principal_in_tenant(principal_with_scopes(
+            principal("eve", "sess-wildcard-eve"), [wild_scope.clone()],
+        ), "acme")
+        assert !principal_tenant_scopes_bound(unbound)
+    }
+}
+
+test "security sse idle silent from connect armed by first clock" {
+    // Differential r9: a peer silent from connect never presented
+    // a chunk, so the idle clock never started and expire_idle
+    // could never reap it. The first presented clock arms it.
+    let silent = SseParser.new_full(0, 1000, 5000)
+    assert silent.idle_deadline_ms() == 0
+    assert !silent.expire_idle(1000)
+    assert silent.idle_deadline_ms() == 6000
+    assert !silent.expire_idle(6000)
+    assert silent.expire_idle(6001)
+    assert silent.is_poisoned()
+    // An empty timer tick arms the same way, then does not move
+    // the deadline, and a late tick does not resurrect.
+    let tick = SseParser.new_full(0, 1000, 5000)
+    assert tick.push_at("", 1000) is .Ok(_)
+    assert tick.idle_deadline_ms() == 6000
+    assert tick.push_at("", 6000) is .Ok(_)
+    assert tick.idle_deadline_ms() == 6000
+    assert tick.push_at("", 6001) is .Err(_)
+    assert tick.is_poisoned()
+    // Explicit zero idle deadline never arms.
+    let open = SseParser.new_full(0, 0, 0)
+    assert !open.expire_idle(1000)
+    assert open.idle_deadline_ms() == 0
+    assert open.push_at("data: one\n\n", 999999999) is .Ok(_)
+    // Reset clears the arm; the next presented clock re-arms.
+    silent.reset()
+    assert silent.idle_deadline_ms() == 0
+    assert !silent.expire_idle(100000)
+    assert silent.idle_deadline_ms() == 105000
+}
+
+test "security sse idle reaps partial earlier deadline wins" {
+    // Differential r10: idle is not empty-buffer-only. A peer that
+    // sends a partial block then goes silent is reaped by
+    // whichever deadline comes first; with idle shorter than the
+    // partial deadline, expire_idle poisons before expire_partial
+    // would, and a late terminator does not resurrect it.
+    let parser = SseParser.new_full(0, 30000, 5000)
+    assert parser.push_at("data: x\n", 1000) is .Ok(_)
+    assert parser.buffered_bytes() > 0
+    assert !parser.expire_partial(6001)
+    assert parser.expire_idle(6001)
+    assert parser.is_poisoned()
+    assert parser.push_at("\n", 6002) is .Err(_)
+    // Arming via expire_idle also ends legacy clockless use: a
+    // clockless chunk after the arm fails closed (mixing), it
+    // does not bypass the idle bound just armed.
+    let armed = SseParser.new_full(0, 30000, 5000)
+    assert !armed.expire_idle(1000)
+    assert armed.idle_deadline_ms() == 6000
+    assert armed.push("data: x\n\n") is .Err(_)
+    assert armed.is_poisoned()
+    // expire_partial still does not arm (r9), but its presented
+    // clock is high-water: a regressed expire_idle arms at the
+    // clamped time, never in the past.
+    let probe = SseParser.new_full(0, 30000, 5000)
+    assert !probe.expire_partial(100000)
+    assert probe.idle_deadline_ms() == 0
+    assert !probe.expire_idle(1000)
+    assert probe.idle_deadline_ms() == 105000
+}
+
+test "security sse body framing and upgrade token refused" {
+    let none = Vec.new<str>()
+    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
+    // WS parity: the SSE GET has no body, so framing headers are
+    // a smuggling desync shape on an authenticated stream.
+    assert sse_check_request_head(
+        "${base}Content-Length: 44\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Content-Length: 0\r\nContent-Length: 0\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Transfer-Encoding: chunked\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Expect: 100-continue\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Content-Length: 0\r\n\r\n", none, none,
+    ) is .Ok(_)
+    // Half an upgrade: Connection naming the Upgrade token without
+    // an Upgrade header is the same upgrade-confusion shape.
+    assert sse_check_request_head(
+        "${base}Connection: keep-alive, Upgrade\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Connection: keep-alive\r\nConnection: keep-alive\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Connection: keep-alive\r\n\r\n", none, none,
+    ) is .Ok(_)
+    // HTAB in the request target, as on the WS handshake.
+    assert sse_check_request_head(
+        "GET /events\tadmin HTTP/1.1\r\nHost: api.example.com\r\n\r\n",
+        none, none,
+    ) is .Err(_)
+}
