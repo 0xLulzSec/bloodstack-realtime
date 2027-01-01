@@ -103,7 +103,7 @@ pub fn sse_encode(event: str, id: str, data: str) -> Result<str, str> {
     }
     // Split data into lines on \n, \r\n and lone \r. Copy whole
     // runs between delimiters: slicing one byte at a time
-    // (data[i..i+1]) cuts multi-byte UTF-8 sequences in half and
+    // cuts multi-byte UTF-8 sequences in half and
     // panics/corrupts on any non-ASCII payload. Delimiters are
     // ASCII, so run boundaries are always char boundaries.
     let start: u64 = 0
@@ -339,14 +339,13 @@ priv fn SseParser.fail(mut p: SseParser, message: str) -> Result<Vec<SseEvent>, 
     .Err(message.clone())
 }
 
-// Present a clock: clamp regressions to the high-water mark.
+// Present a clock: clamp regressions to the high-water mark and
+// refuse implausible-future timestamps (shared rt_guard_clock), so
+// one u64::MAX cannot wedge the parser's deadlines at end of time.
 priv fn SseParser.guard_now(mut p: SseParser, now_ms: u64) -> u64 {
-    if now_ms > p.last_now_ms {
-        p.last_now_ms = now_ms
-        now_ms
-    } else {
-        p.last_now_ms
-    }
+    let guarded = rt_guard_clock(p.last_now_ms, now_ms)
+    if guarded.1 { p.last_now_ms = guarded.0 }
+    guarded.0
 }
 
 // Arm the idle clock at the first clock presentation. A peer that
@@ -436,17 +435,44 @@ pub fn SseParser.expire_idle(mut p: SseParser, now_ms: u64) -> bool {
     true
 }
 
+// Split a block into field lines on LF, CRLF and bare CR alike:
+// the SSE spec treats all three as line endings, so a bare CR
+// inside a block ("data: a\revent: forged") is a field boundary,
+// not data — parsing it as one line was a differential against
+// EventSource. Delimiters are ASCII, so run boundaries are always
+// char boundaries (no byte-slicing inside multi-byte UTF-8).
+fn sse_split_lines(block: str) -> Vec<str> {
+    let lines = Vec.new<str>()
+    let start: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= block.len() { break }
+        let b = block.byte(i)
+        if b == 10 || b == 13 {
+            lines.push(block[start..i].clone())
+            i = i + 1
+            if b == 13 && i < block.len() && block.byte(i) == 10 {
+                i = i + 1
+            }
+            start = i
+        } else {
+            i = i + 1
+        }
+    }
+    if start < block.len() {
+        lines.push(block[start..block.len()].clone())
+    }
+    lines
+}
+
 fn sse_parse_block(block: str) -> Option<SseEvent> {
     let event = ""
     let id = ""
     let data = ""
     let has_data = false
+    let has_retry = false
     let retry_ms: u64 = 0
-    for raw_line in block.lines() {
-        let line = raw_line.clone()
-        if line.ends_with("\r") {
-            line = line[0..line.len() - 1].clone()
-        }
+    for line in sse_split_lines(block) {
         if line.is_empty() || line.starts_with(":") {
             continue
         }
@@ -491,11 +517,15 @@ fn sse_parse_block(block: str) -> Option<SseEvent> {
             }
             if digits && parsed <= SSE_MAX_RETRY_MS {
                 retry_ms = parsed
+                has_retry = true
             }
         }
         // Unknown fields are ignored, per the SSE specification.
     }
-    if !has_data && retry_ms == 0 {
+    // A retry-only block surfaces as an event carrying retry_ms
+    // (including an explicit retry: 0) so the caller can apply the
+    // reconnection delay; it is never silently dropped.
+    if !has_data && !has_retry {
         return .None
     }
     .Some(SseEvent {

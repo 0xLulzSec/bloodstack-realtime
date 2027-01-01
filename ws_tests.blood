@@ -735,6 +735,14 @@ test "audit bare cr smuggling and unterminated head refused" {
     assert ws_check_upgrade_request("${unterminated}\r\n", none, none) is .Ok(_)
 }
 
+test "fix05 bare cr in ws handshake refused" {
+    let head = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: a\rCookie: b\r\n\r\n"
+    assert ws_check_upgrade_request(head, Vec.new<str>(), Vec.new<str>()) is .Err(_)
+    // Positive edge: same head with a proper CRLF cookie is accepted.
+    let good = "GET /chat HTTP/1.1\r\nHost: example.com\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nCookie: a\r\n\r\n"
+    assert ws_check_upgrade_request(good, Vec.new<str>(), Vec.new<str>()) is .Ok(_)
+}
+
 test "security ws body framing headers and tab path refused" {
     let none = Vec.new<str>()
     // The upgrade GET has no body: framing headers mean the bytes

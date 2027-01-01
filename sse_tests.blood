@@ -413,6 +413,180 @@ test "security sse idle late chunk empty tick clockless mixing" {
         == SSE_DEFAULT_IDLE_TIMEOUT_MS
 }
 
+test "audit sse encode preserves multibyte utf8" {
+    let encoded = sse_encode("msg", "7", "héllo 🌍\nsegunda línea — ünïcode")
+    assert encoded is .Ok(_)
+    if encoded is .Ok(v) {
+        assert v == "id: 7\nevent: msg\ndata: héllo 🌍\ndata: segunda línea — ünïcode\n\n"
+        let parser = SseParser.new(0)
+        let events = parser.push(v)
+        assert events is .Ok(_)
+        if events is .Ok(evs) {
+            assert evs.len() == 1
+            assert evs[0].data == "héllo 🌍\nsegunda línea — ünïcode"
+        }
+    }
+    // Lone-CR line split with multibyte text on both sides.
+    let cr = sse_encode("", "", "αβ\rγδ")
+    assert cr is .Ok(_)
+    if cr is .Ok(v) { assert v == "data: αβ\ndata: γδ\n\n" }
+}
+
+test "audit sse bare cr smuggling and unterminated head refused" {
+    let none = Vec.new<str>()
+    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
+    assert sse_check_request_head(
+        "${base}X-Test: a\rCookie: session=evil\r\n\r\n", none, none,
+    ) is .Err(_)
+    assert sse_check_request_head(
+        "${base}Last-Event-ID: 5\r\n", none, none,
+    ) is .Err(_)
+    assert sse_last_event_id(
+        "${base}X-Test: a\rLast-Event-ID: 999\r\n\r\n",
+    ) is .Err(_)
+    assert sse_check_request_head("${base}\r\n", none, none) is .Ok(_)
+}
+
+test "fix06 sse parser splits fields on bare cr" {
+    let parser = SseParser.new(0)
+    let r = parser.push("data: a\revent: forged\n\n")
+    assert r is .Ok(_)
+    if r is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].event == "forged"
+        assert events[0].data == "a"
+    }
+    // Bare-CR blank line terminates the block too.
+    let parser2 = SseParser.new(0)
+    let r2 = parser2.push("event: m\rdata: yo\r\r")
+    assert r2 is .Ok(_)
+    if r2 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].event == "m"
+        assert events[0].data == "yo"
+    }
+    // Explicit retry: 0 surfaces instead of vanishing.
+    let parser3 = SseParser.new(0)
+    let r3 = parser3.push("retry: 0\n\n")
+    assert r3 is .Ok(_)
+    if r3 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].retry_ms == 0
+    }
+    // Positive edge: ordinary LF stream unchanged, UTF-8 intact.
+    let parser4 = SseParser.new(0)
+    let r4 = parser4.push("data: héllo 🌍\n\n")
+    assert r4 is .Ok(_)
+    if r4 is .Ok(events) {
+        assert events.len() == 1
+        assert events[0].data == "héllo 🌍"
+    }
+}
+
+test "fix05 bare cr in sse heads refused" {
+    assert sse_last_event_id("Last-Event-ID: 1\rLast-Event-ID: 2\r\n") is .Err(_)
+    let origins: Vec<str> = ["https://app.example.com"]
+    let hosts: Vec<str> = ["api.example.com"]
+    let head = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nCookie: a\rCookie: b\r\n\r\n"
+    assert sse_check_request_head_strict(head, origins, hosts) is .Err(_)
+    // Positive edge: proper CRLF head still accepted.
+    let good = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\nCookie: a\r\n\r\n"
+    assert sse_check_request_head_strict(good, origins, hosts) is .Ok(_)
+    let id_r = sse_last_event_id("Last-Event-ID: 7\r\n")
+    assert id_r is .Ok(_)
+    if id_r is .Ok(v) { assert v == 7 }
+}
+
+test "security sse wildcard origin and host fail closed" {
+    // Wildcard allowlist entries are invalid, never match-all: a
+    // credentialed SSE stream must not open to any origin/host (and
+    // thereby any tenant/channel behind it) because an operator
+    // wrote "*" or a subdomain wildcard.
+    let wild_origins: Vec<str> = [
+        "*", "https://*", "https://*.example.com",
+        "https://app.example.com:*", "*.example.com",
+    ]
+    for wild in wild_origins {
+        assert !ws_valid_origin(wild)
+        assert !ws_origin_allowed("https://evil.example.com", [wild.clone()])
+        assert sse_response_headers(
+            "https://app.example.com", [wild.clone()],
+        ) is .Err(_)
+        // A wildcard entry poisons a mixed allowlist, not ignored.
+        assert sse_response_headers(
+            "https://app.example.com",
+            ["https://app.example.com", wild.clone()],
+        ) is .Err(_)
+    }
+    // Wildcard Origin header values never match an exact allowlist.
+    let allowed: Vec<str> = ["https://app.example.com"]
+    for wild in ["*", "https://*", "https://*.example.com"] {
+        assert sse_response_headers(wild, allowed) is .Err(_)
+    }
+    // Positive edge: exact origin still works and ACAO is never "*".
+    let head = s_ok(sse_response_headers("https://app.example.com", allowed))
+    assert head.contains(
+        "Access-Control-Allow-Origin: https://app.example.com\r\n",
+    )
+    assert !head.contains("Access-Control-Allow-Origin: *")
+    // Request-head parity: wildcard allowed hosts/origins and
+    // wildcard Host/Origin headers are all refused fail-closed.
+    let hosts: Vec<str> = ["api.example.com"]
+    let good = "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: https://app.example.com\r\n\r\n"
+    assert sse_check_request_head_strict(good, allowed, hosts) is .Ok(_)
+    for wild_host in ["*", "*.example.com", "api.*.example.com"] {
+        assert !ws_valid_host(wild_host)
+        assert sse_check_request_head_strict(
+            good, allowed, [wild_host.clone()],
+        ) is .Err(_)
+        assert sse_check_request_head_strict(
+            good, allowed, ["api.example.com", wild_host.clone()],
+        ) is .Err(_)
+    }
+    for wild in wild_origins {
+        assert sse_check_request_head_strict(
+            good, [wild.clone()], hosts,
+        ) is .Err(_)
+    }
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: *\r\nOrigin: https://app.example.com\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: *.example.com\r\nOrigin: https://app.example.com\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    assert sse_check_request_head_strict(
+        "GET /events HTTP/1.1\r\nHost: api.example.com\r\nOrigin: *\r\n\r\n",
+        allowed, hosts,
+    ) is .Err(_)
+    // Tenant/channel side: a tenant-bound subscribe/publish grant
+    // cannot be widened by a wildcard pattern into another tenant,
+    // and wildcard grants themselves are not tenant-bound (strict
+    // tenant mode refuses them at connect).
+    let bound = principal_in_tenant(principal_with_scopes(
+        principal("ana", "sess-wildcard"),
+        ["subscribe:acme.#", "publish:acme.#"],
+    ), "acme")
+    assert principal_tenant_scopes_bound(bound)
+    assert principal_can_subscribe(bound, "acme.chat.messages")
+    assert !principal_can_subscribe(bound, "#")
+    assert !principal_can_subscribe(bound, "*")
+    assert !principal_can_subscribe(bound, "*.chat.messages")
+    assert !principal_can_subscribe(bound, "globex.#")
+    assert !principal_can_subscribe(bound, "acme2.#")
+    assert !principal_can_publish(bound, "globex.chat")
+    assert !pattern_covers("acme.#", "#")
+    assert !pattern_covers("acme.#", "*")
+    assert !pattern_covers("acme.*", "*.messages")
+    for wild_scope in ["subscribe:#", "subscribe:*", "subscribe:*.#"] {
+        let unbound = principal_in_tenant(principal_with_scopes(
+            principal("eve", "sess-wildcard-eve"), [wild_scope.clone()],
+        ), "acme")
+        assert !principal_tenant_scopes_bound(unbound)
+    }
+}
+
 test "security sse idle silent from connect armed by first clock" {
     // Differential r9: a peer silent from connect never presented
     // a chunk, so the idle clock never started and expire_idle
@@ -474,40 +648,6 @@ test "security sse idle reaps partial earlier deadline wins" {
     assert probe.idle_deadline_ms() == 0
     assert !probe.expire_idle(1000)
     assert probe.idle_deadline_ms() == 105000
-}
-
-test "audit sse encode preserves multibyte utf8" {
-    let encoded = sse_encode("msg", "7", "héllo 🌍\nsegunda línea — ünïcode")
-    assert encoded is .Ok(_)
-    if encoded is .Ok(v) {
-        assert v == "id: 7\nevent: msg\ndata: héllo 🌍\ndata: segunda línea — ünïcode\n\n"
-        let parser = SseParser.new(0)
-        let events = parser.push(v)
-        assert events is .Ok(_)
-        if events is .Ok(evs) {
-            assert evs.len() == 1
-            assert evs[0].data == "héllo 🌍\nsegunda línea — ünïcode"
-        }
-    }
-    // Lone-CR line split with multibyte text on both sides.
-    let cr = sse_encode("", "", "αβ\rγδ")
-    assert cr is .Ok(_)
-    if cr is .Ok(v) { assert v == "data: αβ\ndata: γδ\n\n" }
-}
-
-test "audit sse bare cr smuggling and unterminated head refused" {
-    let none = Vec.new<str>()
-    let base = "GET /events HTTP/1.1\r\nHost: api.example.com\r\n"
-    assert sse_check_request_head(
-        "${base}X-Test: a\rCookie: session=evil\r\n\r\n", none, none,
-    ) is .Err(_)
-    assert sse_check_request_head(
-        "${base}Last-Event-ID: 5\r\n", none, none,
-    ) is .Err(_)
-    assert sse_last_event_id(
-        "${base}X-Test: a\rLast-Event-ID: 999\r\n\r\n",
-    ) is .Err(_)
-    assert sse_check_request_head("${base}\r\n", none, none) is .Ok(_)
 }
 
 test "security sse body framing and upgrade token refused" {

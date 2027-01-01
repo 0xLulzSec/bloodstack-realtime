@@ -212,7 +212,7 @@ monotonic source; the guard is the seatbelt, not the steering.
 | `hub.connect(principal, now_ms) -> Result<u64, str>` | Register a connection for a verified `Principal` (build with `principal(user, session_id)`, `principal_in_tenant`, `principal_with_scopes`, `principal_grant`, `principal_expiring`); returns its id. Refuses invalid/expired principals, revoked sessions, malformed scopes, connections past `max_connections` / per-(tenant,user) / per-tenant caps, unbound tenant scopes when `require_tenant_scoped_principals` is set, and fresh connects past the per-(tenant,user) connect-churn rate (`connect_rate_per_sec`/`connect_rate_burst`, retained across disconnect; resume reconnects exempt). There is no connect-by-user-string. `hub.tenant_connection_count(tenant)` reads the fairness accounting. |
 | `hub.revoke_session(session_id, now_ms) -> u64` / `hub.is_revoked(session_id)` | Revoke a token/session: live connections using it are cut, reconnecting and resuming with it are refused. Returns connections cut. Entries are pruned after `revoked_session_ttl_ms` (set it above the longest credential lifetime) or at an explicit `revoke_session_until(session_id, now_ms, expires_at_ms)`; the store is capped at `max_revoked_sessions`, oldest evicted first and counted. `prune_revoked_sessions(now_ms)` / `revoked_count()` expose the pruning. |
 | `hub.issue_resume_token(id, entropy, now_ms)` / `hub.resume(principal, token, last_seen_id, entropy, now_ms)` | Reconnect/resume, below. |
-| `hub.disconnect_user(user, now_ms, reason) -> u64` / `hub.disconnect_user_tenant(tenant, user, now_ms, reason)` | Cut every device of a user without revoking sessions (and forget their resume state). The user-only form is cross-tenant by design (a same-named user in another tenant is cut too) and fails closed (0) under `require_tenant_scoped_principals`; the tenant form cuts exactly one (tenant, user). Empty tenant = untenanted principals only. |
+| `hub.disconnect_user(user, now_ms, reason) -> u64` / `hub.disconnect_user_tenant(tenant, user, now_ms, reason)` | Cut every device of a user without revoking sessions (and forget their resume state). The user-only form fails closed (0) when the named user's audience spans more than one tenant, and always under `require_tenant_scoped_principals`; the tenant form cuts exactly one (tenant, user). Empty tenant = untenanted principals only. |
 | `hub.disconnect(id, now_ms, reason) -> bool` | Forget a connection: an open one leaves its rooms and emits `room_left` + `disconnected`; a hub-closed slow consumer is simply forgotten. |
 | `hub.connection(id)` / `hub.connections()` / `hub.all_connections()` | Snapshots (`Connection`): user, status, timestamps, rooms, subscriptions, outbox depth/bytes, closed flag and reason. `connections()` is open only. |
 | `hub.is_connected(id)` / `hub.connection_count()` / `hub.user_connections(user)` / `hub.user_connections_tenant(tenant, user)` | Liveness and multi-device lookup. `user_connections` is user-only/cross-tenant and fails closed (empty) under `require_tenant_scoped_principals`; the tenant form returns one (tenant, user)'s ids. |
@@ -275,7 +275,7 @@ members as replay recipients by setting those fields.
 |---|---|
 | `hub.send_to(id, env, now_ms)` | One connection (trusted server send). |
 | `hub.send_to_from(sender_id, target_id, env, now_ms)` | Client DM: `send:` scope checked against the target user **in the sender's tenant** (bare `send:<user>` or tenant-bound `send:<tenant>:<user>`; only an explicit `send:*` crosses tenants and strict tenant mode refuses `send:*` at connect; wildcard lookalikes like `send:acme:*` are malformed, and a tenant-bound grant naming another tenant is refused at connect as a dead grant), sender stamped. |
-| `hub.send_to_user(user, env, now_ms)` | Every open connection of the user (trusted, user-only and cross-tenant by design — a same-named user in another tenant receives it live and on resume; refused outright under `require_tenant_scoped_principals`). |
+| `hub.send_to_user(user, env, now_ms)` | Every open connection of the user (trusted, user-only; refused when the user's live/resume audience spans more than one tenant and outright under `require_tenant_scoped_principals`; single-tenant replay is tenant-bound). |
 | `hub.send_to_user_tenant(tenant, user, env, now_ms)` | Trusted DM to one user's connections in one tenant only (live plus tenant-bound resume replay; room/topic cleared). Empty tenant = untenanted principals only. |
 | `hub.broadcast(env, now_ms)` / `hub.broadcast_except(exclude_id, env, now_ms)` | Every open connection, optionally except one (trusted, cross-tenant by design; refused across tenants under `require_tenant_scoped_principals`). A non-zero `exclude_id` is a client broadcast: `broadcast:*` scope required, sender stamped. |
 | `hub.broadcast_tenant(tenant, env, now_ms)` / `hub.broadcast_tenant_except(tenant, exclude_id, env, now_ms)` | Trusted broadcast to one tenant only (live plus resume-pending, tenant-bound replay); room/topic cleared. |
@@ -320,9 +320,9 @@ strict mode cannot be silently undone by the trusted path;
 one tenant only, with tenant-bound replay, and
 `hub.send_to_user_tenant(tenant, user, env, now_ms)` is the
 tenant-bound form of the user DM: user names are not
-tenant-qualified, so plain `send_to_user` reaches a same-named user
-in every tenant (live and via its unbound replay entry) and is
-refused outright in strict mode. Use tenant rooms/topics,
+tenant-qualified, so plain `send_to_user` is refused whenever the
+named user's audience spans tenants (and outright in strict mode),
+with tenant-bound replay otherwise. Use tenant rooms/topics,
 `broadcast_tenant`, or `send_to_user_tenant` for tenant traffic. The connect-churn bucket
 store evicts only fully-refilled buckets, so eviction can never
 reset a principal's allowance; when no bucket is full a new
@@ -548,7 +548,7 @@ The SSE `id:` is the envelope id, so a reconnecting client's
 | `sse_heartbeat()` / `sse_comment(text)` / `sse_retry(ms)` | Comment heartbeat, sanitized comment (control characters refused), reconnection-delay hint (capped). |
 | `sse_check_request_head(head, allowed_origins, allowed_hosts)` / `sse_check_request_head_strict(...)` | Validate the SSE request head fail-closed (WS-handshake parity): 16 KiB / 64-header caps, no bare CR, a blank-line-terminated head, exact `GET <path> HTTP/1.1` (no HTAB, dot-segment or percent-encoded-separator/dot path), no obs-fold/trailing data/ambiguous path, no duplicate `Host`/`Origin`/`Cookie`/`Authorization`/`Last-Event-ID`/`Connection`/`Content-Length`, no body-framing headers (nonzero `Content-Length`, any `Transfer-Encoding`/`Expect`), `Upgrade` and a `Connection: Upgrade` token refused, required valid `Host` (strict refuses an empty allowlist), Origin policy as below, canonical `Last-Event-ID` parsed into the returned `SseRequest`. Bound the cursor against `hub.last_envelope_id()` before trusting it, or use the bounded forms below. |
 | `sse_check_request_head_bounded(head, allowed_origins, allowed_hosts, hub.last_envelope_id())` / `sse_check_request_head_strict_bounded(...)` | As above, plus a `Last-Event-ID` ahead of issued envelope ids is refused, so the bound cannot be forgotten between validation and resume/ack use. |
-| `sse_response_headers(origin, allowed_origins)` | The `200 text/event-stream` head under the same Origin policy as the WebSocket handshake: an allowlist requires an exact Origin match (echoed in `Access-Control-Allow-Origin`, never `*`); no allowlist refuses any Origin. |
+| `sse_response_headers(origin, allowed_origins)` | The `200 text/event-stream` head under the same Origin policy as the WebSocket handshake: an allowlist requires an exact Origin match (echoed in `Access-Control-Allow-Origin`, never `*`); wildcard allowlist entries (`*`, `https://*.example.com`) are invalid and refused fail-closed, never match-all; no allowlist refuses any Origin. |
 | `sse_last_event_id(headers)` | Strict `Last-Event-ID` extraction: absent reads 0; duplicate/malformed/non-numeric, obs-folded, whitespace-before-colon, leading-zero and control-character shapes are errors, never a silent replay-everything reset; only the head is scanned (a cursor in the body is not a header). |
 | `sse_last_event_id_bounded(headers, hub.last_envelope_id())` | As above, plus a cursor ahead of every issued envelope id (spoofed or previous-incarnation) is refused — never feed an unvalidated cursor to `ack_through` or resume. `Hub.resume` itself treats a future cursor as resync-from-buffer rather than silently skipping replay. |
 
@@ -620,7 +620,7 @@ stats sends=2 queued=2 dropped=0 expired=1
 
 ```bash
 blood check
-blood test --release    # 152 tests
+blood test --release    # 162 tests
 cd examples && blood run     # example above
 cd examples && blood run --release -- bench   # 10k-connection benchmark
 ```

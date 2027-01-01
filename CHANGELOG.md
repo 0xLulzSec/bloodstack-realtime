@@ -3,11 +3,40 @@
 All notable changes to this package are documented in this file.
 The format follows Keep a Changelog, and versions follow semantic versioning.
 
-## [Unreleased]
-
-## [0.1.0] - 2026-12-31
+## Unreleased
 
 ### Security
+
+- Audit residual fixes (162 tests): replay recipients are now also
+  session-bound, so a DM targeted at one device cannot be collected
+  on resume by another device/session of the same user; plain
+  `send_to_user` and the other user-only views/actions
+  (`disconnect_user`, `presence_of`, `user_connections`,
+  `resume_pending`, `is_online`) fail closed whenever the named
+  user's live/resume audience spans more than one tenant, with
+  tenant-bound replay for a single-tenant audience. Duplicate
+  correlation-id suppression is keyed by (tenant, user), so a
+  same-named user in another tenant reusing an id is not refused.
+  The clock guard refuses implausible-future timestamps (past
+  2100-01-01, or >366 days ahead of an established mark, u64::MAX
+  included) without storing them, so one extreme `now_ms` cannot
+  wedge the hub or the SSE parser. The SSE parser splits field
+  lines on bare CR as well as LF/CRLF, and an explicit `retry: 0`
+  surfaces instead of vanishing. `Hub.resume` no longer burns the
+  single-use token on a post-auth capacity failure (retry once a
+  slot frees), and a partial room/subscription restore sets
+  `resync_required`. CI is pinned (checkout by 40-char SHA,
+  ubuntu-24.04, Blood 0.0.28 by SHA-256) and runs `ci-smoke.sh`. Wildcard SSE origin/host allowlist entries (`*`, subdomain wildcards) are refused fail-closed and never match-all, with an adversarial regression test also proving a tenant-bound subscribe/publish grant cannot be widened by `#`/`*` into another tenant; the README test count is corrected to the verified total.
+  Integration with current `main` restores its differential
+  r9-r11 security behaviour and tests that the hardening snapshot
+  had overwritten: tenant-bound `send:` grants naming another
+  tenant are refused at connect, the public authorization
+  predicates refuse malformed scope grammar and malformed targets,
+  WS/SSE request heads refuse body-framing headers, HTAB and
+  dot-segment/percent-encoded paths, the SSE idle clock is armed
+  by the first presented clock and reaps partial blocks too, and
+  per-tenant correlation-id suppression is pinned. Test-name
+  superset of `main` verified (162 >= 152).
 
 - Differential review r11 (residual, auth/origin lane): the WS
   upgrade and SSE request-head validators now refuse body-framing
@@ -76,6 +105,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   stamp activity and break a clockless stream). 2 negative tests
   (146 total).
 
+### Security
+
 - Differential review r8 (residual): `send:` scope grammar is
   exactly `send:*` / `send:<user>` / `send:<tenant>:<user>`.
   Decision on `send:*`: it stays the one explicit cross-tenant DM
@@ -109,9 +140,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   Token-bucket refill (client, ack, connect) saturates at capacity
   without computing an overflowing `elapsed * rate`, and
   revocation-TTL / heartbeat / SSE partial deadlines saturate at
-  u64::MAX instead of wrapping. `ci-smoke.sh` covers
-  example/quick-start output drift locally; the remote CI
-  workflow runs `blood check` and `blood test` only.
+  u64::MAX instead of wrapping. `ci-smoke.sh` now runs in CI so
+  example/quick-start output drift fails the build.
 
 - Differential review r7 (residual): the remaining user-only
   views/actions — `disconnect_user`, `presence_of`,
@@ -344,6 +374,8 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   library manifest, declared `caps: []` (smallest true set; see manifest),
   moved the example program to the `examples/` workspace member, and pinned
   the toolchain in `workspace.blood`.
+
+## [0.1.0] - 2026-12-31
 
 ### Added
 
