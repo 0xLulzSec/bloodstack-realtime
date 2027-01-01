@@ -19,8 +19,8 @@ security audit of your own code.
 
 **Do not open a public issue for a security vulnerability.**
 
-Report it privately through GitHub private vulnerability reporting
-for this repository:
+Report it privately to **anonymous@rebirth666.com**, or through
+GitHub private vulnerability reporting for this repository:
 <https://github.com/0xLulzSec/bloodstack-realtime/security/advisories/new>
 
 A useful report includes:
@@ -71,11 +71,19 @@ Targets for an independently maintained project, not an SLA:
 
 ## Declared surface
 
-- Capabilities (`caps`): none (`caps: []`)
+- Capabilities (`caps`): none declared (`caps: []`); the socket
+  transport's functions declare `needs { std.sys.Net, std.sys.Poll }`
+  (plus `std.sys.Clock` for the client/convenience loop), so a
+  consumer grants network access explicitly. Tests declare
+  `test_caps: [.Net, .Clock, .Scheduler]` for the live loopback suite.
 - FFI / native bridges: none
 - Dependencies: none (`deps: []`)
-- External services / data leaving the machine: none of its own — the core is transport-agnostic; the caller owns
-  sockets, TLS termination, and moving frames
+- External services / data leaving the machine: the transport binds
+  loopback only and refuses wildcard/public binds (no TLS in this
+  package; bearer credentials must never cross a public interface in
+  plaintext — terminate TLS in a proxy in front of the loopback
+  listener). The core remains transport-agnostic for callers who own
+  their own sockets/TLS.
 
 The hub authenticates nobody: a principal is the verified result of
 the caller's auth layer, and a client-supplied user string must never

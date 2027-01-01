@@ -1,9 +1,9 @@
 /// Runnable example for bloodstack_realtime; not part of the library.
 Package {
     name: "bloodstack_realtime_example"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodstack_realtime.main"
-    caps: [.Clock, .Env, .Stdio]
+    caps: [.Clock, .Env, .Stdio, .Net, .Scheduler]
     deps: [
         Dep { name: "bloodstack_realtime", source: .Path { path: ".." }, caps: [] }
     ]

@@ -1,0 +1,1749 @@
+namespace bloodstack_realtime
+
+// Real TCP/WebSocket transport for the hub (transport.blood).
+//
+// This is the socket layer the core deliberately does not own: a
+// non-blocking TCP listener on loopback, one std.sys.Poll readiness
+// queue (epoll on Linux, kqueue on Darwin), the RFC 6455 opening
+// handshake validated by ws_check_upgrade_request_strict, masked
+// client frames decoded by ws_decode_client_frame and reassembled by
+// WsReassembler, and hub outboxes drained onto the wire as unmasked
+// server text frames. Nothing here is simulated: bytes move through
+// std.sys.Net sockets, and transport_tests.blood proves it against a
+// live loopback peer (including a raw-socket adversarial peer).
+//
+// Fail-closed rules, in order:
+//   - Loopback bind only (127.0.0.1 / localhost / ::1). This package
+//     performs no TLS, and the handshake carries a bearer credential,
+//     so binding a wildcard or public address would put that
+//     credential on the wire in plaintext; bind() refuses instead of
+//     downgrading. Terminate TLS in a proxy in front of the loopback
+//     listener for remote clients.
+//   - No unauthenticated mode. bind() requires at least one
+//     TransportCredential; a handshake must present exactly one
+//     `Authorization: Bearer <token>` header whose SHA-256 matches a
+//     registered credential, and only that credential's verified
+//     Principal is connected to the hub. Tokens are never stored or
+//     logged in plaintext here (only their digest), never accepted
+//     from the URL, and a missing/duplicate/malformed header is a
+//     401 before any 101 is written.
+//   - Origin/Host allowlists are the strict ws_check form: an empty
+//     allowed_hosts is refused at bind time, and the Origin policy is
+//     exactly the codec's (allowlist = exact match required; no
+//     allowlist = any Origin refused).
+//   - Every buffer is capped: handshake head (WS_MAX_HEAD_BYTES),
+//     inbound frame buffer (ws_max_frame_bytes of the frame cap),
+//     reassembled message (the frame cap), per-connection unsent
+//     outbound bytes, connection count, accepts and messages per poll
+//     round, and handshake/idle deadlines. Crossing a cap closes that
+//     connection (counted in TransportStats); bytes are never
+//     silently dropped to make room, and a hub Delivery that lists a
+//     slow consumer in `disconnected` closes its socket here.
+//   - Client envelopes reach only the authorized hub paths
+//     (join/subscribe/leave/unsubscribe control events,
+//     broadcast_room_except for room traffic, publish_from for topic
+//     traffic), so scopes, membership and sender stamping are the
+//     hub's, not re-implemented. Binary frames, invalid envelopes and
+//     refused operations get a bounded transport.error envelope or a
+//     close, never a trusted-server send path.
+//
+// Driving model: the caller owns the loop. poll_once(timeout_ms,
+// now_ms) waits at most timeout_ms for socket readiness, services
+// what is ready, reaps deadline-expired connections, sweeps hub
+// heartbeat expiry, sends due hub pings and flushes outboxes.
+// serve_for(duration_ms) is the convenience loop on the wall clock.
+// Time presented to the hub is the caller's now_ms (monotonic), as
+// everywhere else in this package.
+
+pub const TRANSPORT_DEFAULT_MAX_CONNECTIONS: u64 = 256
+pub const TRANSPORT_MAX_CONNECTIONS_CEILING: u64 = 4096
+pub const TRANSPORT_DEFAULT_MAX_FRAME_PAYLOAD: u64 = 131072
+pub const TRANSPORT_MAX_FRAME_PAYLOAD_CEILING: u64 = 1048576
+pub const TRANSPORT_DEFAULT_MAX_OUTBOUND_BYTES: u64 = 262144
+pub const TRANSPORT_MAX_OUTBOUND_CEILING: u64 = 16777216
+pub const TRANSPORT_DEFAULT_HANDSHAKE_TIMEOUT_MS: u64 = 10000
+pub const TRANSPORT_DEFAULT_IDLE_TIMEOUT_MS: u64 = 120000
+pub const TRANSPORT_MAX_TIMEOUT_MS: u64 = 3600000
+pub const TRANSPORT_MAX_CREDENTIALS: u64 = 1024
+pub const TRANSPORT_MIN_TOKEN_BYTES: u64 = 16
+pub const TRANSPORT_MAX_TOKEN_BYTES: u64 = 512
+
+const RT_LISTENER_TOKEN: u64 = 9223372036854775808
+const RT_MAX_ACCEPTS_PER_POLL: u64 = 64
+const RT_MAX_MESSAGES_PER_POLL: u64 = 64
+const RT_MAX_READ_BYTES_PER_POLL: u64 = 262144
+const RT_MAX_DRAIN_PER_POLL: u64 = 256
+
+pub struct TransportConfig {
+    // Loopback only: "127.0.0.1", "localhost" or "::1". Port 0 asks
+    // the OS for an ephemeral port (read it back with
+    // TransportServer.port).
+    pub bind_host: str
+    pub port: u64
+    // Origin allowlist (empty = refuse any Origin header) and Host
+    // allowlist (must be non-empty; strict form).
+    pub allowed_origins: Vec<str>
+    pub allowed_hosts: Vec<str>
+    // Server-preferred subprotocols; empty = negotiate none.
+    pub supported_subprotocols: Vec<str>
+    // Zero selects the default; values above the ceiling are clamped.
+    pub max_connections: u64
+    pub max_frame_payload: u64
+    pub max_outbound_bytes: u64
+    pub handshake_timeout_ms: u64
+    pub idle_timeout_ms: u64
+}
+
+pub fn transport_default_config() -> TransportConfig {
+    TransportConfig {
+        bind_host: "127.0.0.1",
+        port: 0,
+        allowed_origins: Vec.new<str>(),
+        allowed_hosts: ["127.0.0.1", "localhost"],
+        supported_subprotocols: Vec.new<str>(),
+        max_connections: 0,
+        max_frame_payload: 0,
+        max_outbound_bytes: 0,
+        handshake_timeout_ms: 0,
+        idle_timeout_ms: 0,
+    }
+}
+
+fn rt_clamp_transport_config(cfg: TransportConfig) -> TransportConfig {
+    let out = cfg.clone()
+    out.max_connections = if cfg.max_connections == 0 {
+        TRANSPORT_DEFAULT_MAX_CONNECTIONS
+    } else if cfg.max_connections > TRANSPORT_MAX_CONNECTIONS_CEILING {
+        TRANSPORT_MAX_CONNECTIONS_CEILING
+    } else { cfg.max_connections }
+    out.max_frame_payload = if cfg.max_frame_payload == 0 {
+        TRANSPORT_DEFAULT_MAX_FRAME_PAYLOAD
+    } else if cfg.max_frame_payload > TRANSPORT_MAX_FRAME_PAYLOAD_CEILING {
+        TRANSPORT_MAX_FRAME_PAYLOAD_CEILING
+    } else if cfg.max_frame_payload < 1024 {
+        1024
+    } else { cfg.max_frame_payload }
+    out.max_outbound_bytes = if cfg.max_outbound_bytes == 0 {
+        TRANSPORT_DEFAULT_MAX_OUTBOUND_BYTES
+    } else if cfg.max_outbound_bytes > TRANSPORT_MAX_OUTBOUND_CEILING {
+        TRANSPORT_MAX_OUTBOUND_CEILING
+    } else if cfg.max_outbound_bytes < 4096 {
+        4096
+    } else { cfg.max_outbound_bytes }
+    out.handshake_timeout_ms = if cfg.handshake_timeout_ms == 0 {
+        TRANSPORT_DEFAULT_HANDSHAKE_TIMEOUT_MS
+    } else if cfg.handshake_timeout_ms > TRANSPORT_MAX_TIMEOUT_MS {
+        TRANSPORT_MAX_TIMEOUT_MS
+    } else { cfg.handshake_timeout_ms }
+    out.idle_timeout_ms = if cfg.idle_timeout_ms == 0 {
+        TRANSPORT_DEFAULT_IDLE_TIMEOUT_MS
+    } else if cfg.idle_timeout_ms > TRANSPORT_MAX_TIMEOUT_MS {
+        TRANSPORT_MAX_TIMEOUT_MS
+    } else { cfg.idle_timeout_ms }
+    out
+}
+
+// One bearer credential bound to the verified Principal it mints.
+// Only the token's SHA-256 hex digest is kept.
+pub struct TransportCredential {
+    pub token_hash: str
+    pub principal: Principal
+}
+
+fn rt_token_shape_ok(token: str) -> bool {
+    if token.len() < TRANSPORT_MIN_TOKEN_BYTES
+        || token.len() > TRANSPORT_MAX_TOKEN_BYTES {
+        return false
+    }
+    let i: u64 = 0
+    loop {
+        if i >= token.len() { break }
+        let b = token.byte(i)
+        // Visible ASCII except space: no header smuggling shapes.
+        if b < 33 || b > 126 { return false }
+        i = i + 1
+    }
+    true
+}
+
+pub fn transport_credential(
+    token: str, principal: Principal,
+) -> Result<TransportCredential, str> {
+    if !rt_token_shape_ok(token) {
+        return .Err("transport token must be 16..512 visible ASCII bytes")
+    }
+    .Ok(TransportCredential {
+        token_hash: rt_sha256_hex(token),
+        principal: principal.clone(),
+    })
+}
+
+fn rt_hash_shape_ok(hash: str) -> bool {
+    if hash.len() != 64 { return false }
+    let i: u64 = 0
+    loop {
+        if i >= hash.len() { break }
+        let b = hash.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 97 && b <= 102)
+        if !ok { return false }
+        i = i + 1
+    }
+    true
+}
+
+// Lengths are fixed (64 hex) before this is called; the loop never
+// exits early on a mismatch.
+fn rt_hash_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u64 = 0
+    let i: u64 = 0
+    loop {
+        if i >= a.len() { break }
+        diff = diff | (a.byte(i).to_u64() ^ b.byte(i).to_u64())
+        i = i + 1
+    }
+    diff == 0
+}
+
+pub struct TransportStats {
+    pub accepted: u64
+    pub refused_over_capacity: u64
+    pub handshakes_ok: u64
+    pub handshakes_refused: u64
+    pub auth_refused: u64
+    pub messages_in: u64
+    pub messages_refused: u64
+    pub messages_out: u64
+    pub bytes_in: u64
+    pub bytes_out: u64
+    pub protocol_errors: u64
+    pub backpressure_closes: u64
+    pub deadline_closes: u64
+    pub peer_closes: u64
+}
+
+fn rt_empty_transport_stats() -> TransportStats {
+    TransportStats {
+        accepted: 0, refused_over_capacity: 0, handshakes_ok: 0,
+        handshakes_refused: 0, auth_refused: 0, messages_in: 0,
+        messages_refused: 0, messages_out: 0, bytes_in: 0, bytes_out: 0,
+        protocol_errors: 0, backpressure_closes: 0, deadline_closes: 0,
+        peer_closes: 0,
+    }
+}
+
+struct RtConn {
+    hub_id: u64
+    handshaked: bool
+    inbound: Vec<u8>
+    outbound: Vec<u8>
+    reassembler: WsReassembler
+    accepted_ms: u64
+    last_activity_ms: u64
+    close_after_flush: bool
+}
+
+struct RtSock {
+    raw: i32
+    sock: std.os.Fd
+}
+
+pub struct TransportServer {
+    cfg: TransportConfig
+    hub: Hub
+    listener: Option<std.os.Fd>
+    listener_raw: i32
+    poller: std.sys.Poller
+    conns: Map<i32, RtConn>
+    socks: Vec<RtSock>
+    fd_list: Vec<i32>
+    credentials: Vec<TransportCredential>
+    stats: TransportStats
+    closed: bool
+}
+
+// ---------- raw fd helpers (same pattern as the std kqueue recipe) ----------
+
+fn rt_close_fd(move fd: std.os.Fd) needs { std.sys.Net } {
+    std.sys.Net.close_quiet(move fd)
+}
+
+fn rt_sock_index(s: TransportServer, raw: i32) -> i64 {
+    let items = s.socks.view_linear()
+    for i in 0..items.len() {
+        if items[i].raw == raw { return i.to_i64() }
+    }
+    -1
+}
+
+fn rt_close_sock(mut s: TransportServer, raw: i32)
+    needs { std.sys.Net }
+{
+    let idx = rt_sock_index(s, raw)
+    if idx < 0 { return }
+    let held: Option<RtSock> = try {
+        .Some(s.socks.swap_remove(idx.to_u64())?)
+    } catch { std.NotFound {} => .None }
+    if move held is .Some(cl) {
+        let RtSock { sock, .. } = move cl
+        rt_close_fd(move sock)
+    }
+}
+
+fn rt_watch(
+    mut poller: std.sys.Poller, fd: i32, raw: u64,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let token = std.sys.Token { raw: raw }
+    let modified: bool = try {
+        std.sys.Poll.modify(mut poller, fd, token, interest)?; true
+    } catch { std.sys.IoError { .. } => false }
+    if modified { return true }
+    try {
+        std.sys.Poll.register(mut poller, fd, token, interest)?; true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn rt_conn_interest(c: RtConn) -> std.sys.Interest {
+    let base = std.sys.Interest.of(.Readable)
+    if c.outbound.len() > 0 {
+        std.sys.Interest.union(base, std.sys.Interest.of(.Writable))
+    } else { base }
+}
+
+// One non-blocking read appended to `into`. Returns (bytes, state):
+// state 0 = moved/would-block, 1 = peer EOF, 2 = fatal error.
+fn rt_read_some(
+    fd: std.os.Fd, mut into: Vec<u8>, max_bytes: u64,
+) -> (u64, u64) needs { std.sys.Net } {
+    let chunk = std.bytes.Bytes.with_capacity(16384)
+    let f = fd
+    let want = if max_bytes > 16384 { 16384 } else { max_bytes }
+    let got: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.recv_upto(f, mut chunk, want)?)
+    } catch { e => .Err(e) }
+    match got {
+        .Ok(n) => {
+            if n == 0 { return (0, 1) }
+            for b in chunk.into_vec() { into.push(b) }
+            (n, 0)
+        },
+        .Err(e) => {
+            if e.kind is .WouldBlock { (0, 0) } else { (0, 2) }
+        },
+    }
+}
+
+// One non-blocking write of `tx` from the front. Returns
+// (bytes, state) with the same state coding as rt_read_some.
+fn rt_write_some(
+    fd: std.os.Fd, tx: Vec<u8>,
+) -> (u64, u64) needs { std.sys.Net } {
+    if tx.len() == 0 { return (0, 0) }
+    let data = std.bytes.Bytes.from_vec(tx.clone())
+    let f = fd
+    let put: Result<u64, std.sys.IoError> = try {
+        .Ok(std.sys.Net.send_from(f, data, 0)?)
+    } catch { e => .Err(e) }
+    match put {
+        .Ok(n) => if n == 0 { (0, 2) } else { (n, 0) },
+        .Err(e) => {
+            if e.kind is .WouldBlock { (0, 0) } else { (0, 2) }
+        },
+    }
+}
+
+fn rt_read_conn(
+    mut s: TransportServer, raw: i32, mut into: Vec<u8>,
+    max_bytes: u64,
+) -> (u64, u64) needs { std.sys.Net } {
+    let idx = rt_sock_index(s, raw)
+    if idx < 0 { return (0, 2) }
+    rt_read_some(
+        s.socks.view_linear()[idx.to_u64()].sock, mut into, max_bytes,
+    )
+}
+
+fn rt_write_conn(
+    mut s: TransportServer, raw: i32, tx: Vec<u8>,
+) -> (u64, u64) needs { std.sys.Net } {
+    let idx = rt_sock_index(s, raw)
+    if idx < 0 { return (0, 2) }
+    rt_write_some(s.socks.view_linear()[idx.to_u64()].sock, tx)
+}
+
+fn rt_drop_prefix(v: Vec<u8>, n: u64) -> Vec<u8> {
+    if n == 0 { return v.clone() }
+    if n >= v.len() { return Vec.new<u8>() }
+    let out = Vec.new<u8>()
+    let i: u64 = n
+    loop {
+        if i >= v.len() { break }
+        out.push(v[i])
+        i = i + 1
+    }
+    out
+}
+
+fn rt_bytes_to_str(bytes: Vec<u8>) -> Option<str> {
+    match try std.bytes.Bytes.from_vec(bytes.clone()).to_str() {
+        .Ok(v) => .Some(v),
+        .Err(_) => .None,
+    }
+}
+
+// Index just past the blank line ending an HTTP head, or 0 when the
+// head is not complete yet. CRLF and LF-only heads both terminate;
+// the ws validator then judges the head itself fail-closed.
+fn rt_head_end(bytes: Vec<u8>) -> u64 {
+    let i: u64 = 0
+    loop {
+        if i + 4 <= bytes.len()
+            && bytes[i] == 13 && bytes[i + 1] == 10
+            && bytes[i + 2] == 13 && bytes[i + 3] == 10 {
+            return i + 4
+        }
+        if i + 2 <= bytes.len() && bytes[i] == 10 && bytes[i + 1] == 10 {
+            return i + 2
+        }
+        if i >= bytes.len() { break }
+        i = i + 1
+    }
+    0
+}
+
+// Exactly one `Authorization: Bearer <token>` header, or None.
+// Duplicate, folded, whitespace-before-colon and non-Bearer shapes
+// are refused here even though the ws validator also refuses
+// duplicate critical headers: auth never depends on one layer.
+fn rt_bearer_token(head: str) -> Option<str> {
+    let found = ""
+    let count: u64 = 0
+    for raw_line in head.split("\n") {
+        let line = raw_line.trim()
+        let colon = (try line.find(":")).ok() ?? line.len()
+        if colon == 0 || colon >= line.len() { continue }
+        let name = line[0..colon].clone()
+        if name.trim() != name { continue }
+        if !std.text.eq_ignore_ascii_case(name, "authorization") {
+            continue
+        }
+        count = count + 1
+        let value = line[colon + 1..line.len()].trim()
+        if value.len() <= 7
+            || !std.text.eq_ignore_ascii_case(value[0..7].clone(), "Bearer ") {
+            return .None
+        }
+        found = value[7..value.len()].trim()
+    }
+    if count != 1 || !rt_token_shape_ok(found) { return .None }
+    .Some(found)
+}
+
+fn rt_http_refusal(status: u64) -> Vec<u8> {
+    let reason = if status == 401 { "Unauthorized" } else { "Bad Request" }
+    std.bytes.of_str(
+        "HTTP/1.1 ${status} ${reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+    )
+}
+
+// ---------- bind / lifecycle ----------
+
+pub fn TransportServer.bind(
+    cfg: TransportConfig, hub: Hub,
+    credentials: Vec<TransportCredential>,
+) -> Result<TransportServer, str> needs { std.sys.Net, std.sys.Poll } {
+    let cfg = rt_clamp_transport_config(cfg)
+    if cfg.port > 65535 { return .Err("transport port out of range") }
+    if cfg.allowed_hosts.len() == 0 {
+        return .Err("transport allowed_hosts must be non-empty (strict Host)")
+    }
+    if credentials.len() == 0 {
+        return .Err("transport requires at least one credential; unauthenticated mode is refused")
+    }
+    if credentials.len() > TRANSPORT_MAX_CREDENTIALS {
+        return .Err("too many transport credentials")
+    }
+    let i: u64 = 0
+    loop {
+        if i >= credentials.len() { break }
+        if !rt_hash_shape_ok(credentials[i].token_hash) {
+            return .Err("transport credential token_hash must be sha256 hex; use transport_credential")
+        }
+        let j: u64 = i + 1
+        loop {
+            if j >= credentials.len() { break }
+            if rt_hash_eq(
+                credentials[i].token_hash, credentials[j].token_hash,
+            ) {
+                return .Err("duplicate transport credential")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    let port16 = cfg.port.to_u16()
+    let addr = if cfg.bind_host == "127.0.0.1"
+        || cfg.bind_host == "localhost" {
+        std.sys.SocketAddr.localhost(port16)
+    } else if cfg.bind_host == "::1" {
+        std.sys.SocketAddr.localhost_v6(port16)
+    } else {
+        return .Err("transport binds loopback only (127.0.0.1, localhost, ::1); plaintext bearer credentials are never exposed on a public interface")
+    }
+    let listener = match try std.sys.Net.listen(
+        addr, std.sys.ListenOptions {},
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("transport listen failed"),
+    }
+    let nonblocking: bool = try {
+        std.sys.Net.set_nonblocking(listener, true)?; true
+    } catch { std.sys.IoError { .. } => false }
+    let raw = listener.borrow().raw_fd()
+    if !nonblocking {
+        rt_close_fd(move listener)
+        return .Err("transport listener could not be set non-blocking")
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(v) => v,
+        .Err(_) => {
+            rt_close_fd(move listener)
+            return .Err("transport poll queue could not be opened")
+        },
+    }
+    if !rt_watch(
+        mut poller, raw, RT_LISTENER_TOKEN,
+        std.sys.Interest.of(.Readable),
+    ) {
+        std.sys.Poll.close(mut poller) ?? ()
+        rt_close_fd(move listener)
+        return .Err("transport listener could not be watched")
+    }
+    .Ok(TransportServer {
+        cfg: cfg.clone(),
+        hub: hub.clone(),
+        listener: .Some(move listener),
+        listener_raw: raw,
+        poller: poller,
+        conns: Map.new<i32, RtConn>(),
+        socks: Vec.new_linear<RtSock>(),
+        fd_list: Vec.new<i32>(),
+        credentials: credentials.clone(),
+        stats: rt_empty_transport_stats(),
+        closed: false,
+    })
+}
+
+pub fn TransportServer.port(s: TransportServer) -> u64
+    needs { std.sys.Net }
+{
+    if s.closed { return 0 }
+    match s.listener {
+        .Some(v) => {
+            let got: Result<u16, std.sys.IoError> = try {
+                .Ok(std.sys.Net.local_port(v)?)
+            } catch { e => .Err(e) }
+            match got { .Ok(p) => p.to_u64(), .Err(_) => 0 }
+        },
+        .None => 0,
+    }
+}
+
+pub fn TransportServer.connection_count(s: TransportServer) -> u64 {
+    s.fd_list.len()
+}
+
+pub fn TransportServer.transport_stats(s: TransportServer) -> TransportStats {
+    s.stats.clone()
+}
+
+pub fn TransportServer.hub_stats(s: TransportServer) -> HubStats {
+    s.hub.stats()
+}
+
+pub fn TransportServer.is_closed(s: TransportServer) -> bool {
+    s.closed
+}
+
+// Close one transport connection: deregister, close the socket and
+// disconnect its hub record. Idempotent per fd.
+fn rt_close_conn(
+    mut s: TransportServer, fd: i32, now_ms: u64, reason: str,
+) needs { std.sys.Net, std.sys.Poll } {
+    let held = s.conns.remove(fd)
+    let kept = Vec.new<i32>()
+    for other in s.fd_list {
+        if other != fd { kept.push(other) }
+    }
+    s.fd_list = kept
+    std.sys.Poll.deregister(mut s.poller, fd) ?? ()
+    rt_close_sock(mut s, fd)
+    match held {
+        .Some(c) => {
+            if c.hub_id > 0 {
+                let _ = s.hub.disconnect(c.hub_id, now_ms, reason)
+            }
+        },
+        .None => (),
+    }
+}
+
+pub fn TransportServer.close(mut s: TransportServer, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    if s.closed { return }
+    s.closed = true
+    let fds = s.fd_list.clone()
+    for fd in fds {
+        rt_close_conn(mut s, fd, now_ms, "transport closed")
+    }
+    std.sys.Poll.deregister(mut s.poller, s.listener_raw) ?? ()
+    let held = s.listener
+    s.listener = .None
+    match move held {
+        .Some(f) => rt_close_fd(move f),
+        .None => (),
+    }
+    std.sys.Poll.close(mut s.poller) ?? ()
+}
+
+// Close and consume the (linear) server value. Use this when the
+// server is owned outright; close() alone is for a server borrowed
+// from a Mutex or similar container.
+pub fn TransportServer.dispose(move s: TransportServer, now_ms: u64)
+    needs { std.sys.Net, std.sys.Poll }
+{
+    s.close(now_ms)
+    let TransportServer { socks, listener, .. } = move s
+    Vec.drain_with<RtSock>(move socks, |move cl: RtSock| {
+        let RtSock { sock, .. } = move cl
+        rt_close_fd(move sock)
+    })
+    match move listener {
+        .Some(f) => rt_close_fd(move f),
+        .None => (),
+    }
+}
+
+// ---------- outbound path / backpressure ----------
+
+// Queue raw bytes for one connection under its outbound cap.
+// False = cap would be crossed; the caller closes the connection
+// (fail-closed) instead of dropping bytes silently.
+fn rt_queue_bytes(
+    mut s: TransportServer, fd: i32, bytes: Vec<u8>,
+) -> bool {
+    let held = s.conns.lookup(fd)
+    match held {
+        .None => false,
+        .Some(c) => {
+            if c.outbound.len() + bytes.len() > s.cfg.max_outbound_bytes {
+                return false
+            }
+            let conn = c.clone()
+            for b in bytes { conn.outbound.push(b) }
+            s.conns.insert(fd, conn)
+            true
+        },
+    }
+}
+
+// Try to write one connection's outbound buffer now. Returns false
+// when the connection died and was closed.
+fn rt_flush_conn(
+    mut s: TransportServer, fd: i32, now_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    loop {
+        let held = s.conns.lookup(fd)
+        let conn = match held {
+            .None => return false,
+            .Some(c) => c.clone(),
+        }
+        if conn.outbound.len() == 0 {
+            if conn.close_after_flush {
+                rt_close_conn(mut s, fd, now_ms, "transport closing")
+                return false
+            }
+            let _ = rt_watch(
+                mut s.poller, fd, fd.to_u64() + 1, rt_conn_interest(conn),
+            )
+            return true
+        }
+        let step = rt_write_conn(mut s, fd, conn.outbound.clone())
+        if step.1 == 2 {
+            s.stats.peer_closes = s.stats.peer_closes + 1
+            rt_close_conn(mut s, fd, now_ms, "transport write failed")
+            return false
+        }
+        if step.0 == 0 {
+            // Socket full: keep every byte, watch for writable.
+            let _ = rt_watch(
+                mut s.poller, fd, fd.to_u64() + 1, rt_conn_interest(conn),
+            )
+            return true
+        }
+        s.stats.bytes_out = s.stats.bytes_out + step.0
+        conn.outbound = rt_drop_prefix(conn.outbound.clone(), step.0)
+        s.conns.insert(fd, conn)
+    }
+}
+
+// Drain hub outboxes onto sockets. An envelope is only taken from
+// the hub when its whole frame fits the connection's remaining
+// outbound cap; otherwise the slow consumer is closed fail-closed
+// (counted), never silently dropped or left to grow memory.
+fn rt_flush_hub_outboxes(
+    mut s: TransportServer, now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let fds = s.fd_list.clone()
+    for fd in fds {
+        let drained: u64 = 0
+        loop {
+            if drained >= RT_MAX_DRAIN_PER_POLL { break }
+            let held = s.conns.lookup(fd)
+            let conn = match held {
+                .None => break,
+                .Some(c) => c.clone(),
+            }
+            if !conn.handshaked || conn.hub_id == 0
+                || conn.close_after_flush {
+                break
+            }
+            if !s.hub.is_connected(conn.hub_id) {
+                // Hub cut this consumer (Disconnect policy / sweep /
+                // revocation): close the socket to match.
+                s.stats.backpressure_closes =
+                    s.stats.backpressure_closes + 1
+                rt_close_conn(mut s, fd, now_ms, "hub disconnected")
+                break
+            }
+            let peeked = s.hub.peek(conn.hub_id, 1)
+            if peeked.len() == 0 { break }
+            let frame = ws_encode_text(encode_envelope(peeked[0]))
+            if conn.outbound.len() + frame.len()
+                > s.cfg.max_outbound_bytes {
+                s.stats.backpressure_closes =
+                    s.stats.backpressure_closes + 1
+                rt_close_conn(mut s, fd, now_ms, "slow consumer")
+                break
+            }
+            let taken = s.hub.drain(conn.hub_id, 1, now_ms)
+            if taken.len() == 0 { break }
+            if !rt_queue_bytes(mut s, fd, frame) {
+                s.stats.backpressure_closes =
+                    s.stats.backpressure_closes + 1
+                rt_close_conn(mut s, fd, now_ms, "slow consumer")
+                break
+            }
+            s.stats.messages_out = s.stats.messages_out + 1
+            drained = drained + 1
+        }
+        let _ = rt_flush_conn(mut s, fd, now_ms)
+    }
+}
+
+// Trusted server-side publish, then flush. Delivery.disconnected
+// slow consumers have their sockets closed by the flush pass.
+pub fn TransportServer.publish(
+    mut s: TransportServer, topic: str, e: Envelope, now_ms: u64,
+) -> Result<Delivery, str> needs { std.sys.Net, std.sys.Poll } {
+    if s.closed { return .Err("transport is closed") }
+    let delivery = s.hub.publish(topic, e, now_ms)
+    rt_flush_hub_outboxes(mut s, now_ms)
+    delivery
+}
+
+pub fn TransportServer.broadcast_room(
+    mut s: TransportServer, room: str, e: Envelope, now_ms: u64,
+) -> Result<Delivery, str> needs { std.sys.Net, std.sys.Poll } {
+    if s.closed { return .Err("transport is closed") }
+    let delivery = s.hub.broadcast_room(room, e, now_ms)
+    rt_flush_hub_outboxes(mut s, now_ms)
+    delivery
+}
+
+// ---------- inbound path ----------
+
+fn rt_queue_envelope(
+    mut s: TransportServer, fd: i32, e: Envelope,
+) -> bool {
+    rt_queue_bytes(mut s, fd, ws_encode_text(encode_envelope(e)))
+}
+
+// Bounded, non-reflecting error/ack envelopes for control traffic.
+fn rt_reply(
+    mut s: TransportServer, fd: i32, event: str, payload: str,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let e = envelope(event, payload)
+    if !rt_queue_envelope(mut s, fd, e) {
+        s.stats.backpressure_closes = s.stats.backpressure_closes + 1
+        rt_close_conn(mut s, fd, now_ms, "slow consumer")
+        return
+    }
+    s.stats.messages_out = s.stats.messages_out + 1
+    let _ = rt_flush_conn(mut s, fd, now_ms)
+}
+
+fn rt_handle_text(
+    mut s: TransportServer, fd: i32, hub_id: u64, text: str,
+    now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    s.stats.messages_in = s.stats.messages_in + 1
+    let env = match decode_envelope(text) {
+        .Ok(v) => v,
+        .Err(_) => {
+            s.stats.messages_refused = s.stats.messages_refused + 1
+            rt_reply(mut s, fd, "transport.error", "invalid_envelope", now_ms)
+            return
+        },
+    }
+    if env.event == "transport.join"
+        || env.event == "transport.subscribe"
+        || env.event == "transport.leave"
+        || env.event == "transport.unsubscribe" {
+        if !env.room.is_empty() || !env.topic.is_empty()
+            || env.payload.is_empty() || env.payload.len() > 256 {
+            s.stats.messages_refused = s.stats.messages_refused + 1
+            rt_reply(mut s, fd, "transport.error", "invalid_control", now_ms)
+            return
+        }
+        let ok = if env.event == "transport.join" {
+            s.hub.join(hub_id, env.payload, now_ms) is .Ok(_)
+        } else if env.event == "transport.subscribe" {
+            s.hub.subscribe(hub_id, env.payload, now_ms) is .Ok(_)
+        } else if env.event == "transport.leave" {
+            s.hub.leave(hub_id, env.payload, now_ms)
+        } else {
+            s.hub.unsubscribe(hub_id, env.payload)
+        }
+        if ok {
+            let ack = if env.event == "transport.join" {
+                "transport.joined"
+            } else if env.event == "transport.subscribe" {
+                "transport.subscribed"
+            } else if env.event == "transport.leave" {
+                "transport.left"
+            } else { "transport.unsubscribed" }
+            rt_reply(mut s, fd, ack, env.payload, now_ms)
+        } else {
+            s.stats.messages_refused = s.stats.messages_refused + 1
+            rt_reply(mut s, fd, "transport.error", "refused", now_ms)
+        }
+        return
+    }
+    if env.event.starts_with("transport.") {
+        s.stats.messages_refused = s.stats.messages_refused + 1
+        rt_reply(mut s, fd, "transport.error", "unknown_control", now_ms)
+        return
+    }
+    let delivery: Result<Delivery, str> = if !env.room.is_empty()
+        && env.topic.is_empty() {
+        s.hub.broadcast_room_except(env.room, hub_id, env, now_ms)
+    } else if env.room.is_empty() && !env.topic.is_empty() {
+        s.hub.publish_from(hub_id, env.topic, env, now_ms)
+    } else {
+        .Err("envelope must carry exactly one of room/topic")
+    }
+    match delivery {
+        .Ok(_) => rt_flush_hub_outboxes(mut s, now_ms),
+        .Err(_) => {
+            s.stats.messages_refused = s.stats.messages_refused + 1
+            rt_reply(mut s, fd, "transport.error", "refused", now_ms)
+        },
+    }
+}
+
+// Process buffered frames for one handshaked connection. Returns
+// false when the connection was closed.
+fn rt_process_frames(
+    mut s: TransportServer, fd: i32, now_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let handled: u64 = 0
+    loop {
+        if handled >= RT_MAX_MESSAGES_PER_POLL { return true }
+        let held = s.conns.lookup(fd)
+        let conn = match held {
+            .None => return false,
+            .Some(c) => c.clone(),
+        }
+        if conn.inbound.len() == 0 { return true }
+        if conn.inbound.len()
+            > ws_max_frame_bytes(s.cfg.max_frame_payload) {
+            s.stats.protocol_errors = s.stats.protocol_errors + 1
+            rt_close_conn(mut s, fd, now_ms, "frame too large")
+            return false
+        }
+        let decoded = ws_decode_client_frame(
+            conn.inbound.clone(), s.cfg.max_frame_payload,
+        )
+        if decoded.status == "incomplete" { return true }
+        if decoded.status != "ok" || decoded.frame is .None {
+            s.stats.protocol_errors = s.stats.protocol_errors + 1
+            let _ = rt_queue_bytes(
+                mut s, fd,
+                match ws_encode_close(1002, "protocol error") {
+                    .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+                },
+            )
+            let held2 = s.conns.lookup(fd)
+            match held2 {
+                .Some(c2) => {
+                    let conn2 = c2.clone()
+                    conn2.close_after_flush = true
+                    conn2.inbound = Vec.new<u8>()
+                    s.conns.insert(fd, conn2)
+                },
+                .None => (),
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+            return false
+        }
+        let frame = decoded.frame ?? WsFrame {
+            fin: true, opcode: 0, masked: true, payload: Vec.new<u8>(),
+        }
+        conn.inbound = rt_drop_prefix(conn.inbound.clone(), decoded.consumed)
+        conn.last_activity_ms = now_ms
+        s.conns.insert(fd, conn.clone())
+        let _ = s.hub.touch(conn.hub_id, now_ms)
+        handled = handled + 1
+        let reassembler = conn.reassembler.clone()
+        let pushed = reassembler.push_at(frame.clone(), now_ms)
+        // Persist reassembler state whatever happened.
+        let held3 = s.conns.lookup(fd)
+        match held3 {
+            .Some(c3) => {
+                let conn3 = c3.clone()
+                conn3.reassembler = reassembler.clone()
+                s.conns.insert(fd, conn3)
+            },
+            .None => return false,
+        }
+        let message = match pushed {
+            .Ok(v) => v,
+            .Err(_) => {
+                s.stats.protocol_errors = s.stats.protocol_errors + 1
+                rt_close_conn(mut s, fd, now_ms, "reassembly refused")
+                return false
+            },
+        }
+        let msg = match message {
+            .None => continue,
+            .Some(v) => v,
+        }
+        if msg.opcode == WS_OP_PING {
+            let pong = match ws_pong_for(WsFrame {
+                fin: true, opcode: WS_OP_PING, masked: true,
+                payload: msg.payload.clone(),
+            }) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+            if pong.len() == 0 || !rt_queue_bytes(mut s, fd, pong) {
+                s.stats.backpressure_closes =
+                    s.stats.backpressure_closes + 1
+                rt_close_conn(mut s, fd, now_ms, "slow consumer")
+                return false
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+        } else if msg.opcode == WS_OP_PONG {
+            continue
+        } else if msg.opcode == WS_OP_CLOSE {
+            s.stats.peer_closes = s.stats.peer_closes + 1
+            let echo = match ws_encode_close(1000, "") {
+                .Ok(v) => v, .Err(_) => Vec.new<u8>(),
+            }
+            let _ = rt_queue_bytes(mut s, fd, echo)
+            let held4 = s.conns.lookup(fd)
+            match held4 {
+                .Some(c4) => {
+                    let conn4 = c4.clone()
+                    conn4.close_after_flush = true
+                    conn4.inbound = Vec.new<u8>()
+                    s.conns.insert(fd, conn4)
+                },
+                .None => (),
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+            return false
+        } else if msg.opcode == WS_OP_TEXT {
+            rt_handle_text(mut s, fd, conn.hub_id, msg.text, now_ms)
+            if s.conns.lookup(fd) is .None { return false }
+        } else {
+            // Binary (and anything else): envelopes are text JSON.
+            s.stats.protocol_errors = s.stats.protocol_errors + 1
+            rt_close_conn(mut s, fd, now_ms, "binary frame refused")
+            return false
+        }
+    }
+}
+
+// Try to complete the opening handshake from buffered bytes.
+// Returns false when the connection was closed/refused.
+fn rt_process_handshake(
+    mut s: TransportServer, fd: i32, now_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let held = s.conns.lookup(fd)
+    let conn = match held {
+        .None => return false,
+        .Some(c) => c.clone(),
+    }
+    let end = rt_head_end(conn.inbound.clone())
+    if end == 0 {
+        if conn.inbound.len() > WS_MAX_HEAD_BYTES {
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            s.stats.protocol_errors = s.stats.protocol_errors + 1
+            rt_close_conn(mut s, fd, now_ms, "handshake head too large")
+            return false
+        }
+        return true
+    }
+    if end > WS_MAX_HEAD_BYTES {
+        s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+        let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(400))
+        let held2 = s.conns.lookup(fd)
+        match held2 {
+            .Some(c2) => {
+                let conn2 = c2.clone()
+                conn2.close_after_flush = true
+                conn2.inbound = Vec.new<u8>()
+                s.conns.insert(fd, conn2)
+            },
+            .None => (),
+        }
+        let _ = rt_flush_conn(mut s, fd, now_ms)
+        return false
+    }
+    let head_bytes = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= end { break }
+        head_bytes.push(conn.inbound[i])
+        i = i + 1
+    }
+    let rest = rt_drop_prefix(conn.inbound.clone(), end)
+    let head = match rt_bytes_to_str(head_bytes) {
+        .Some(v) => v,
+        .None => {
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            rt_close_conn(mut s, fd, now_ms, "handshake not utf-8")
+            return false
+        },
+    }
+    let upgrade = match ws_check_upgrade_request_strict(
+        head, s.cfg.allowed_origins, s.cfg.allowed_hosts,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(400))
+            let held3 = s.conns.lookup(fd)
+            match held3 {
+                .Some(c3) => {
+                    let conn3 = c3.clone()
+                    conn3.close_after_flush = true
+                    conn3.inbound = Vec.new<u8>()
+                    s.conns.insert(fd, conn3)
+                },
+                .None => (),
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+            return false
+        },
+    }
+    let token = match rt_bearer_token(head) {
+        .Some(v) => v,
+        .None => {
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            s.stats.auth_refused = s.stats.auth_refused + 1
+            let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(401))
+            let held4 = s.conns.lookup(fd)
+            match held4 {
+                .Some(c4) => {
+                    let conn4 = c4.clone()
+                    conn4.close_after_flush = true
+                    conn4.inbound = Vec.new<u8>()
+                    s.conns.insert(fd, conn4)
+                },
+                .None => (),
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+            return false
+        },
+    }
+    let presented = rt_sha256_hex(token)
+    let matched: i64 = -1
+    let ci: u64 = 0
+    loop {
+        if ci >= s.credentials.len() { break }
+        if rt_hash_eq(presented, s.credentials[ci].token_hash) {
+            matched = ci.to_i64()
+        }
+        ci = ci + 1
+    }
+    if matched < 0 {
+        s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+        s.stats.auth_refused = s.stats.auth_refused + 1
+        let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(401))
+        let held5 = s.conns.lookup(fd)
+        match held5 {
+            .Some(c5) => {
+                let conn5 = c5.clone()
+                conn5.close_after_flush = true
+                conn5.inbound = Vec.new<u8>()
+                s.conns.insert(fd, conn5)
+            },
+            .None => (),
+        }
+        let _ = rt_flush_conn(mut s, fd, now_ms)
+        return false
+    }
+    let principal = s.credentials[matched.to_u64()].principal.clone()
+    let hub_id = match s.hub.connect(principal, now_ms) {
+        .Ok(v) => v,
+        .Err(_) => {
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            s.stats.auth_refused = s.stats.auth_refused + 1
+            let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(401))
+            let held6 = s.conns.lookup(fd)
+            match held6 {
+                .Some(c6) => {
+                    let conn6 = c6.clone()
+                    conn6.close_after_flush = true
+                    conn6.inbound = Vec.new<u8>()
+                    s.conns.insert(fd, conn6)
+                },
+                .None => (),
+            }
+            let _ = rt_flush_conn(mut s, fd, now_ms)
+            return false
+        },
+    }
+    let selected = ws_select_subprotocol(
+        upgrade.subprotocols, s.cfg.supported_subprotocols,
+    ) ?? ""
+    if s.cfg.supported_subprotocols.len() > 0
+        && upgrade.subprotocols.len() > 0 && selected.is_empty() {
+        let _ = s.hub.disconnect(hub_id, now_ms, "subprotocol refused")
+        s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+        let _ = rt_queue_bytes(mut s, fd, rt_http_refusal(400))
+        let held7 = s.conns.lookup(fd)
+        match held7 {
+            .Some(c7) => {
+                let conn7 = c7.clone()
+                conn7.close_after_flush = true
+                conn7.inbound = Vec.new<u8>()
+                s.conns.insert(fd, conn7)
+            },
+            .None => (),
+        }
+        let _ = rt_flush_conn(mut s, fd, now_ms)
+        return false
+    }
+    let response = match ws_handshake_response_selected(
+        upgrade, selected,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => {
+            let _ = s.hub.disconnect(hub_id, now_ms, "handshake refused")
+            s.stats.handshakes_refused = s.stats.handshakes_refused + 1
+            rt_close_conn(mut s, fd, now_ms, "handshake refused")
+            return false
+        },
+    }
+    conn.hub_id = hub_id
+    conn.handshaked = true
+    conn.inbound = rest
+    conn.last_activity_ms = now_ms
+    s.conns.insert(fd, conn)
+    if !rt_queue_bytes(mut s, fd, std.bytes.of_str(response)) {
+        s.stats.backpressure_closes = s.stats.backpressure_closes + 1
+        rt_close_conn(mut s, fd, now_ms, "slow consumer")
+        return false
+    }
+    s.stats.handshakes_ok = s.stats.handshakes_ok + 1
+    // Ready signal carries the hub connection id so a client can
+    // correlate presence; it grants nothing by itself.
+    rt_reply(mut s, fd, "transport.ready", "${hub_id}", now_ms)
+    if s.conns.lookup(fd) is .None { return false }
+    rt_process_frames(mut s, fd, now_ms)
+}
+
+fn rt_accept_all(
+    mut s: TransportServer, now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let accepted: u64 = 0
+    loop {
+        if accepted >= RT_MAX_ACCEPTS_PER_POLL { break }
+        let next: Option<std.os.Fd> = match s.listener {
+            .Some(v) => try {
+                .Some(std.sys.Net.accept_nonblocking(v)?)
+            } catch { std.sys.IoError { .. } => .None },
+            .None => break,
+        }
+        let client = match next {
+            .None => break,
+            .Some(v) => v,
+        }
+        accepted = accepted + 1
+        s.stats.accepted = s.stats.accepted + 1
+        if s.fd_list.len() >= s.cfg.max_connections {
+            // Fail closed at capacity: accept and immediately close
+            // so the backlog cannot wedge, counted, never queued.
+            s.stats.refused_over_capacity =
+                s.stats.refused_over_capacity + 1
+            std.sys.Net.close_quiet(move client)
+            continue
+        }
+        let nonblocking: bool = try {
+            std.sys.Net.set_nonblocking(client, true)?; true
+        } catch { std.sys.IoError { .. } => false }
+        let fd = client.borrow().raw_fd()
+        if !nonblocking {
+            rt_close_fd(move client)
+            continue
+        }
+        let conn = RtConn {
+            hub_id: 0,
+            handshaked: false,
+            inbound: Vec.new<u8>(),
+            outbound: Vec.new<u8>(),
+            reassembler: WsReassembler.new(s.cfg.max_frame_payload),
+            accepted_ms: now_ms,
+            last_activity_ms: now_ms,
+            close_after_flush: false,
+        }
+        if rt_watch(
+            mut s.poller, fd, fd.to_u64() + 1,
+            std.sys.Interest.of(.Readable),
+        ) {
+            s.conns.insert(fd, conn)
+            s.socks.push_linear(RtSock { raw: fd, sock: move client })
+            s.fd_list.push(fd)
+        } else {
+            rt_close_fd(move client)
+        }
+    }
+}
+
+fn rt_on_readable(
+    mut s: TransportServer, fd: i32, now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let read_total: u64 = 0
+    loop {
+        if read_total >= RT_MAX_READ_BYTES_PER_POLL { break }
+        let held = s.conns.lookup(fd)
+        let conn = match held {
+            .None => return,
+            .Some(c) => c.clone(),
+        }
+        if conn.close_after_flush { break }
+        let inbound = conn.inbound.clone()
+        let step = rt_read_conn(
+            mut s, fd, mut inbound,
+            RT_MAX_READ_BYTES_PER_POLL - read_total,
+        )
+        if step.1 == 1 {
+            s.stats.peer_closes = s.stats.peer_closes + 1
+            rt_close_conn(mut s, fd, now_ms, "peer closed")
+            return
+        }
+        if step.1 == 2 {
+            s.stats.peer_closes = s.stats.peer_closes + 1
+            rt_close_conn(mut s, fd, now_ms, "transport read failed")
+            return
+        }
+        if step.0 == 0 { break }
+        read_total = read_total + step.0
+        s.stats.bytes_in = s.stats.bytes_in + step.0
+        conn.inbound = inbound
+        conn.last_activity_ms = now_ms
+        s.conns.insert(fd, conn.clone())
+        let cap = if conn.handshaked {
+            ws_max_frame_bytes(s.cfg.max_frame_payload)
+        } else { WS_MAX_HEAD_BYTES + ws_max_frame_bytes(s.cfg.max_frame_payload) }
+        if conn.inbound.len() > cap {
+            s.stats.protocol_errors = s.stats.protocol_errors + 1
+            rt_close_conn(mut s, fd, now_ms, "inbound buffer cap")
+            return
+        }
+        let alive = if conn.handshaked {
+            rt_process_frames(mut s, fd, now_ms)
+        } else {
+            rt_process_handshake(mut s, fd, now_ms)
+        }
+        if !alive { return }
+        if step.0 < 16384 { break }
+    }
+    let _ = rt_flush_conn(mut s, fd, now_ms)
+}
+
+fn rt_reap_deadlines(
+    mut s: TransportServer, now_ms: u64,
+) needs { std.sys.Net, std.sys.Poll } {
+    let fds = s.fd_list.clone()
+    for fd in fds {
+        let held = s.conns.lookup(fd)
+        let conn = match held {
+            .None => continue,
+            .Some(c) => c.clone(),
+        }
+        let expired = if !conn.handshaked {
+            now_ms >= conn.accepted_ms
+                && now_ms - conn.accepted_ms
+                    > s.cfg.handshake_timeout_ms
+        } else {
+            now_ms >= conn.last_activity_ms
+                && now_ms - conn.last_activity_ms
+                    > s.cfg.idle_timeout_ms
+        }
+        if expired {
+            s.stats.deadline_closes = s.stats.deadline_closes + 1
+            rt_close_conn(mut s, fd, now_ms, "transport deadline")
+        }
+    }
+}
+
+// One readiness round: buffered work first (so a fairness-capped
+// connection progresses without new socket data), then a bounded
+// Poll wait, then deadlines, hub sweep/pings and outbox flush.
+pub fn TransportServer.poll_once(
+    mut s: TransportServer, timeout_ms: u64, now_ms: u64,
+) -> TransportStats needs { std.sys.Net, std.sys.Poll } {
+    if s.closed { return s.stats.clone() }
+    let fds0 = s.fd_list.clone()
+    for fd in fds0 {
+        let held = s.conns.lookup(fd)
+        match held {
+            .Some(c) => {
+                if c.handshaked && c.inbound.len() > 0
+                    && !c.close_after_flush {
+                    let _ = rt_process_frames(mut s, fd, now_ms)
+                }
+            },
+            .None => (),
+        }
+    }
+    rt_flush_hub_outboxes(mut s, now_ms)
+    let timeout_ns: Option<u64> = .Some(
+        (if timeout_ms > 60000 { 60000 } else { timeout_ms })
+            * 1000000,
+    )
+    let ready = Vec.with_capacity(std.sys.POLL_BATCH)
+    let waited: bool = try {
+        let _ = std.sys.Poll.wait(mut s.poller, mut ready, timeout_ns)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if waited {
+        let i: u64 = 0
+        loop {
+            if i >= ready.len() { break }
+            let ev = ready[i]
+            if ev.token.raw == RT_LISTENER_TOKEN {
+                rt_accept_all(mut s, now_ms)
+            } else if ev.token.raw > 0
+                && ev.token.raw < RT_LISTENER_TOKEN {
+                let fd = (ev.token.raw - 1).to_i32()
+                if ev.hangup || ev.error {
+                    if s.conns.lookup(fd) is .Some(_) {
+                        s.stats.peer_closes = s.stats.peer_closes + 1
+                        rt_close_conn(mut s, fd, now_ms, "peer hangup")
+                    }
+                } else {
+                    if ev.readable {
+                        rt_on_readable(mut s, fd, now_ms)
+                    }
+                    if ev.writable
+                        && s.conns.lookup(fd) is .Some(_) {
+                        let _ = rt_flush_conn(mut s, fd, now_ms)
+                    }
+                }
+            }
+            i = i + 1
+        }
+    }
+    rt_reap_deadlines(mut s, now_ms)
+    // Hub heartbeat: expire silent connections, ping due ones.
+    let expired = s.hub.sweep(now_ms)
+    if expired.len() > 0 {
+        let fds = s.fd_list.clone()
+        for fd in fds {
+            let held = s.conns.lookup(fd)
+            match held {
+                .Some(c) => {
+                    let gone = false
+                    for id in expired {
+                        if id == c.hub_id { gone = true }
+                    }
+                    if gone {
+                        s.stats.deadline_closes =
+                            s.stats.deadline_closes + 1
+                        rt_close_conn(mut s, fd, now_ms, "heartbeat expired")
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    let due = s.hub.due_pings(now_ms)
+    if due.len() > 0 {
+        let fds = s.fd_list.clone()
+        for fd in fds {
+            let held = s.conns.lookup(fd)
+            match held {
+                .Some(c) => {
+                    let wants = false
+                    for id in due {
+                        if id == c.hub_id { wants = true }
+                    }
+                    if wants && c.handshaked && !c.close_after_flush {
+                        let ping = match ws_encode_ping(
+                            std.bytes.of_str("hb"),
+                        ) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+                        if ping.len() == 0
+                            || !rt_queue_bytes(mut s, fd, ping) {
+                            s.stats.backpressure_closes =
+                                s.stats.backpressure_closes + 1
+                            rt_close_conn(mut s, fd, now_ms, "slow consumer")
+                        } else {
+                            let _ = s.hub.mark_ping_sent(c.hub_id, now_ms)
+                            let _ = rt_flush_conn(mut s, fd, now_ms)
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    rt_flush_hub_outboxes(mut s, now_ms)
+    s.stats.clone()
+}
+
+// Convenience loop on the wall clock for duration_ms. now_ms fed to
+// the hub is epoch milliseconds from std.sys.Clock.
+pub fn TransportServer.serve_for(
+    mut s: TransportServer, duration_ms: u64,
+) -> TransportStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let start = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    loop {
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if now - start >= duration_ms { break }
+        let remaining = duration_ms - (now - start)
+        let slice = if remaining > 50 { 50 } else { remaining }
+        let _ = s.poll_once(slice, now)
+    }
+    s.stats.clone()
+}
+
+// ---------- client (loopback) ----------
+
+// A real WebSocket client over a TCP socket, for loopback peers and
+// tests. The caller supplies at least 16 bytes of CSPRNG entropy;
+// the handshake key and per-frame mask keys derive from it (rotated
+// by a counter), so mask unpredictability is exactly the entropy's.
+pub struct WsClient {
+    fd: Option<std.os.Fd>
+    inbound: Vec<u8>
+    reassembler: WsReassembler
+    entropy: Vec<u8>
+    counter: u64
+    closed: bool
+}
+
+fn rt_client_mask(c: WsClient) -> Vec<u8> {
+    let material = Vec.new<u8>()
+    for b in c.entropy { material.push(b) }
+    let n = c.counter
+    material.push((n % 256).to_u8())
+    material.push(((n / 256) % 256).to_u8())
+    material.push(((n / 65536) % 256).to_u8())
+    material.push(((n / 16777216) % 256).to_u8())
+    let digest = std.crypto.sha256(material.view_of())
+    let out = Vec.new<u8>()
+    let i: u64 = 0
+    loop {
+        if i >= 4 { break }
+        out.push(digest[i])
+        i = i + 1
+    }
+    out
+}
+
+fn rt_send_all_deadline(
+    fd: std.os.Fd, bytes: Vec<u8>, timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    let pending = bytes.clone()
+    let start = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    loop {
+        if pending.len() == 0 { return true }
+        let step = rt_write_some(fd, pending.clone())
+        if step.1 == 2 { return false }
+        if step.0 > 0 {
+            pending = rt_drop_prefix(pending.clone(), step.0)
+            continue
+        }
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if now - start >= timeout_ms { return false }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+pub fn ws_client_connect_loopback(
+    port: u64, path: str, host: str, token: str, origin: str,
+    entropy: Vec<u8>,
+) -> Result<WsClient, str> needs { std.sys.Net, std.sys.Clock } {
+    if port == 0 || port > 65535 { return .Err("invalid port") }
+    if entropy.len() < 16 {
+        return .Err("client entropy must be at least 16 bytes")
+    }
+    if !rt_token_shape_ok(token) { return .Err("invalid token shape") }
+    if path.is_empty() || !path.starts_with("/")
+        || path.len() > 1024 || host.is_empty() || host.len() > 255 {
+        return .Err("invalid path or host")
+    }
+    let check = "${path}${host}${origin}"
+    let i: u64 = 0
+    loop {
+        if i >= check.len() { break }
+        let b = check.byte(i)
+        if b < 33 || b > 126 { return .Err("invalid handshake field") }
+        i = i + 1
+    }
+    let digest = std.crypto.sha256(entropy.view_of())
+    let key_bytes = Vec.new<u8>()
+    let ki: u64 = 0
+    loop {
+        if ki >= 16 { break }
+        key_bytes.push(digest[ki])
+        ki = ki + 1
+    }
+    let client_key = std.enc.base64_str(key_bytes, .Standard)
+    let addr = std.sys.SocketAddr.localhost(port.to_u16())
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec {
+        sec: 5, nsec: 0,
+    })
+    let fd = match try std.sys.Net.connect(addr, timeout) {
+        .Ok(v) => v,
+        .Err(_) => return .Err("connect failed"),
+    }
+    let nonblocking: bool = try {
+        std.sys.Net.set_nonblocking(fd, true)?; true
+    } catch { std.sys.IoError { .. } => false }
+    if !nonblocking {
+        rt_close_fd(move fd)
+        return .Err("client socket could not be set non-blocking")
+    }
+    let head = "GET ${path} HTTP/1.1\r\nHost: ${host}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: ${client_key}\r\nSec-WebSocket-Version: 13\r\nAuthorization: Bearer ${token}\r\n"
+    if !origin.is_empty() {
+        head.push("Origin: ${origin}\r\n")
+    }
+    head.push("\r\n")
+    if !rt_send_all_deadline(fd, std.bytes.of_str(head), 5000) {
+        rt_close_fd(move fd)
+        return .Err("handshake send failed")
+    }
+    let inbound = Vec.new<u8>()
+    let start = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    loop {
+        let end = rt_head_end(inbound.clone())
+        if end > 0 {
+            let head_bytes = Vec.new<u8>()
+            let hi: u64 = 0
+            loop {
+                if hi >= end { break }
+                head_bytes.push(inbound[hi])
+                hi = hi + 1
+            }
+            let response = rt_bytes_to_str(head_bytes) ?? ""
+            let accept = match ws_accept_key(client_key) {
+                .Ok(v) => v,
+                .Err(_) => "",
+            }
+            if !response.starts_with("HTTP/1.1 101")
+                || accept.is_empty()
+                || !response.contains(
+                    "Sec-WebSocket-Accept: ${accept}",
+                ) {
+                rt_close_fd(move fd)
+                return .Err("handshake refused: ${response}")
+            }
+            return .Ok(WsClient {
+                fd: .Some(move fd),
+                inbound: rt_drop_prefix(inbound.clone(), end),
+                reassembler: WsReassembler.new(0),
+                entropy: entropy.clone(),
+                counter: 0,
+                closed: false,
+            })
+        }
+        if inbound.len() > WS_MAX_HEAD_BYTES {
+            rt_close_fd(move fd)
+            return .Err("handshake response too large")
+        }
+        let step = rt_read_some(fd, mut inbound, 16384)
+        if step.1 != 0 {
+            rt_close_fd(move fd)
+            return .Err("handshake read failed")
+        }
+        if step.0 == 0 {
+            let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+            if now - start >= 5000 {
+                rt_close_fd(move fd)
+                return .Err("handshake timed out")
+            }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+    }
+}
+
+
+fn rt_read_client(
+    mut c: WsClient, mut into: Vec<u8>, max_bytes: u64,
+) -> (u64, u64) needs { std.sys.Net } {
+    match c.fd {
+        .Some(v) => rt_read_some(v, mut into, max_bytes),
+        .None => (0, 2),
+    }
+}
+
+fn rt_send_client(
+    mut c: WsClient, bytes: Vec<u8>, timeout_ms: u64,
+) -> bool needs { std.sys.Net, std.sys.Clock } {
+    match c.fd {
+        .Some(v) => rt_send_all_deadline(v, bytes, timeout_ms),
+        .None => false,
+    }
+}
+
+pub fn WsClient.send_text(
+    mut c: WsClient, text: str,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Clock } {
+    if c.closed { return .Err("client is closed") }
+    c.counter = c.counter + 1
+    let frame = match ws_encode_text_masked(text, rt_client_mask(c)) {
+        .Ok(v) => v,
+        .Err(m) => return .Err(m),
+    }
+    if c.fd is .None { return .Err("client is closed") }
+    let sent = rt_send_client(mut c, frame, 5000)
+    if sent {
+        .Ok(true)
+    } else {
+        .Err("send failed")
+    }
+}
+
+pub fn WsClient.send_envelope(
+    mut c: WsClient, e: Envelope,
+) -> Result<bool, str> needs { std.sys.Net, std.sys.Clock } {
+    c.send_text(encode_envelope(e))
+}
+
+// Next complete text message, None on timeout. Ping is answered
+// with a masked pong; a close frame or protocol error is an Err.
+pub fn WsClient.recv_text(
+    mut c: WsClient, timeout_ms: u64,
+) -> Result<Option<str>, str> needs { std.sys.Net, std.sys.Clock } {
+    if c.closed { return .Err("client is closed") }
+    let start = (std.sys.Clock.wall().ns / 1000000).to_u64()
+    loop {
+        if c.inbound.len() > 0 {
+            let decoded = ws_decode_server_frame(c.inbound.clone(), 0)
+            if decoded.status == "error" {
+                return .Err("protocol error: ${decoded.error}")
+            }
+            if decoded.status == "ok" {
+                let frame = decoded.frame ?? WsFrame {
+                    fin: true, opcode: 0, masked: false,
+                    payload: Vec.new<u8>(),
+                }
+                c.inbound = rt_drop_prefix(
+                    c.inbound.clone(), decoded.consumed,
+                )
+                let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+                let reassembler = c.reassembler.clone()
+                let pushed = reassembler.push_at(frame.clone(), now)
+                c.reassembler = reassembler.clone()
+                let message = match pushed {
+                    .Ok(v) => v,
+                    .Err(m) => return .Err(m),
+                }
+                match message {
+                    .None => continue,
+                    .Some(msg) => {
+                        if msg.opcode == WS_OP_PING {
+                            c.counter = c.counter + 1
+                            let pong = match ws_encode_frame(
+                                true, WS_OP_PONG, msg.payload.clone(),
+                                rt_client_mask(c),
+                            ) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+                            if pong.len() == 0
+                                || !rt_send_client(mut c, pong, 5000) {
+                                return .Err("pong send failed")
+                            }
+                            continue
+                        }
+                        if msg.opcode == WS_OP_CLOSE {
+                            c.closed = true
+                            return .Err("peer closed")
+                        }
+                        if msg.opcode == WS_OP_TEXT {
+                            return .Ok(.Some(msg.text))
+                        }
+                        continue
+                    },
+                }
+            }
+        }
+        let now = (std.sys.Clock.wall().ns / 1000000).to_u64()
+        if now - start >= timeout_ms { return .Ok(.None) }
+        let inbound = c.inbound.clone()
+        let step = rt_read_client(mut c, mut inbound, 16384)
+        if step.1 != 0 {
+            c.closed = true
+            return .Err("peer closed")
+        }
+        if step.0 == 0 {
+            std.sys.Clock.sleep(std.time.millis(1))
+        } else {
+            c.inbound = inbound
+            if c.inbound.len() > ws_max_frame_bytes(0) {
+                return .Err("inbound frame too large")
+            }
+        }
+    }
+}
+
+pub fn WsClient.close(move c: WsClient)
+    needs { std.sys.Net, std.sys.Clock }
+{
+    let frame = if c.closed {
+        Vec.new<u8>()
+    } else {
+        c.counter = c.counter + 1
+        match ws_encode_close_masked(
+            1000, "", rt_client_mask(c),
+        ) { .Ok(v) => v, .Err(_) => Vec.new<u8>() }
+    }
+    let WsClient { fd, .. } = move c
+    match move fd {
+        .Some(sock) => {
+            if frame.len() > 0 {
+                let _ = rt_send_all_deadline(sock, frame, 1000)
+            }
+            rt_close_fd(move sock)
+        },
+        .None => (),
+    }
+}
+
+// Live hub views for operators/tests driving the transport loop.
+pub fn TransportServer.subscriber_count(
+    s: TransportServer, topic: str,
+) -> u64 {
+    s.hub.subscriber_count(topic)
+}
+
+pub fn TransportServer.room_member_count(
+    s: TransportServer, room: str,
+) -> u64 {
+    s.hub.room_member_count(room)
+}

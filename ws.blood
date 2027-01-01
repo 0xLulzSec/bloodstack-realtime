@@ -13,7 +13,8 @@ namespace bloodstack_realtime
 // violates the selected mask mode are all errors, never partial frames.
 //
 // This file opens no socket and negotiates no extensions: the caller
-// owns the transport and feeds bytes in and out. Per RFC 6455 section
+// owns the transport and feeds bytes in and out (transport.blood is
+// the bundled loopback TCP/WebSocket transport that does so). Per RFC 6455 section
 // 5.3 a server must require masked client frames (WS_MASK_REQUIRE) and
 // a client must reject masked server frames (WS_MASK_FORBID); servers
 // send unmasked, clients mask with a fresh unpredictable key.

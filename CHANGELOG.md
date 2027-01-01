@@ -5,6 +5,35 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
 
 ## Unreleased
 
+### Added
+
+- Real socket transport (`transport.blood`, 168 tests): a
+  non-blocking loopback TCP listener with a `std.sys.Poll` readiness
+  queue running the hub over WebSocket — strict Origin/Host
+  handshake, bearer-credential authentication bound to a verified
+  `Principal` (digest-only storage, no unauthenticated mode, public
+  binds refused because there is no TLS), masked client frames with
+  reassembly, control/room/topic envelope routing through the
+  authorized hub paths only, hub outboxes drained onto the wire, and
+  fail-closed backpressure at every buffer (head, inbound frame,
+  reassembled message, per-connection unsent outbound bytes,
+  connection/accept/message caps, handshake/idle deadlines; slow
+  consumers are closed and counted, never silently dropped). A
+  matching real-socket loopback client (`ws_client_connect_loopback`)
+  and an examples `transport` demo are included. Live loopback tests
+  prove room/topic delivery, default-deny, raw-socket adversarial
+  handshakes/frames, backpressure close, capacity refusal and
+  deadline reaping against real sockets. `SECURITY.md` now lists
+  anonymous@rebirth666.com and `.github/CODEOWNERS` is added.
+
+## [0.1.1] - 2027-01-01
+
+### Changed
+
+- Workspace toolchain pin moved from Blood 0.0.28 to Blood 0.0.29; package patch version bumped for the 0.0.29 retest. SHA256SUMS regenerated (workflow file excluded; it is landed separately).
+
+## [0.1.0] - 2026-12-31
+
 ### Security
 
 - Audit residual fixes (162 tests): replay recipients are now also
@@ -26,7 +55,7 @@ The format follows Keep a Changelog, and versions follow semantic versioning.
   single-use token on a post-auth capacity failure (retry once a
   slot frees), and a partial room/subscription restore sets
   `resync_required`. CI is pinned (checkout by 40-char SHA,
-  ubuntu-24.04, Blood 0.0.28 by SHA-256) and runs `ci-smoke.sh`. Wildcard SSE origin/host allowlist entries (`*`, subdomain wildcards) are refused fail-closed and never match-all, with an adversarial regression test also proving a tenant-bound subscribe/publish grant cannot be widened by `#`/`*` into another tenant; the README test count is corrected to the verified total.
+  ubuntu-24.04, Blood by SHA-256) and runs `ci-smoke.sh`. Wildcard SSE origin/host allowlist entries (`*`, subdomain wildcards) are refused fail-closed and never match-all, with an adversarial regression test also proving a tenant-bound subscribe/publish grant cannot be widened by `#`/`*` into another tenant; the README test count is corrected to the verified total.
   Integration with current `main` restores its differential
   r9-r11 security behaviour and tests that the hardening snapshot
   had overwritten: tenant-bound `send:` grants naming another

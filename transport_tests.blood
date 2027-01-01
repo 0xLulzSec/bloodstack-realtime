@@ -1,0 +1,704 @@
+namespace bloodstack_realtime
+
+// Live loopback tests for transport.blood: a real TCP listener, real
+// WebSocket handshakes and masked frames through std.sys.Net, plus a
+// raw-socket adversarial peer. No simulated transport anywhere here:
+// if the socket layer regresses to a stub, these fail.
+
+fn tt_now_ms() -> u64 needs { std.sys.Clock } {
+    (std.sys.Clock.wall().ns / 1000000).to_u64()
+}
+
+fn tt_credential(
+    token: str, user: str, scopes: Vec<str>,
+) -> TransportCredential {
+    match transport_credential(
+        token,
+        principal_with_scopes(
+            principal(user, "sess-${user}"), scopes,
+        ),
+    ) {
+        .Ok(v) => v,
+        .Err(_) => TransportCredential {
+            token_hash: rt_sha256_hex("fallback-token-000000"),
+            principal: principal("fallback", "sess-fallback"),
+        },
+    }
+}
+
+fn tt_credentials() -> Vec<TransportCredential> {
+    [
+        tt_credential(
+            "ana-token-0123456789abcdef", "ana",
+            ["join:chat:42", "subscribe:chat.#", "publish:chat.#"],
+        ),
+        tt_credential(
+            "budi-token-0123456789abcde", "budi",
+            ["join:chat:42", "subscribe:chat.#", "publish:chat.#"],
+        ),
+        tt_credential("eve-token-0123456789abcdef", "eve", []),
+    ]
+}
+
+fn tt_bind(
+    cfg: TransportConfig,
+) -> TransportServer needs { std.sys.Net, std.sys.Poll } {
+    match TransportServer.bind(cfg, Hub.new(), tt_credentials()) {
+        .Ok(v) => v,
+        .Err(m) => {
+            // Surface the bind error as a test failure with context.
+            assert m == ""
+            match TransportServer.bind(
+                transport_default_config(), Hub.new(),
+                tt_credentials(),
+            ) {
+                .Ok(v) => v,
+                .Err(_) => TransportServer {
+                    cfg: transport_default_config(),
+                    hub: Hub.new(),
+                    listener: .None,
+                    listener_raw: -1,
+                    poller: std.sys.test_poller(),
+                    conns: Map.new<i32, RtConn>(),
+                    socks: Vec.new_linear<RtSock>(),
+                    fd_list: Vec.new<i32>(),
+                    credentials: tt_credentials(),
+                    stats: rt_empty_transport_stats(),
+                    closed: true,
+                },
+            }
+        },
+    }
+}
+
+// Serve until `min_handshakes` clients have handshaked and every
+// connection has gone away (or a bounded round budget runs out).
+fn tt_serve_until_idle(
+    mut server: TransportServer, min_handshakes: u64,
+) -> TransportStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    loop {
+        if rounds >= 2000 { break }
+        let stats = server.poll_once(10, tt_now_ms())
+        if stats.handshakes_ok >= min_handshakes
+            && server.connection_count() == 0 {
+            break
+        }
+        rounds = rounds + 1
+    }
+    let stats = server.transport_stats()
+    server.close(tt_now_ms())
+    stats
+}
+
+fn tt_client(
+    port: u64, token: str, entropy: str,
+) -> WsClient needs { std.sys.Net, std.sys.Clock } {
+    match ws_client_connect_loopback(
+        port, "/ws", "127.0.0.1:${port}", token, "",
+        std.bytes.of_str(entropy),
+    ) {
+        .Ok(v) => v,
+        .Err(m) => {
+            assert m == ""
+            WsClient {
+                fd: .None, inbound: Vec.new<u8>(),
+                reassembler: WsReassembler.new(0),
+                entropy: std.bytes.of_str(entropy),
+                counter: 0, closed: true,
+            }
+        },
+    }
+}
+
+// Receive envelopes until one with `event` arrives; return it.
+fn tt_recv_event(
+    mut client: WsClient, event: str,
+) -> Envelope needs { std.sys.Net, std.sys.Clock } {
+    let tries: u64 = 0
+    loop {
+        if tries >= 20 { break }
+        tries = tries + 1
+        let text = match client.recv_text(3000) {
+            .Ok(v) => v ?? "",
+            .Err(m) => {
+                assert m == ""
+                ""
+            },
+        }
+        if text.is_empty() { continue }
+        let env = match decode_envelope(text) {
+            .Ok(v) => v,
+            .Err(_) => envelope("", ""),
+        }
+        if env.event == event { return env }
+    }
+    envelope("", "")
+}
+
+
+fn tt_bind_refused(
+    cfg: TransportConfig, creds: Vec<TransportCredential>,
+) -> bool needs { std.sys.Net, std.sys.Poll } {
+    match TransportServer.bind(cfg, Hub.new(), creds) {
+        .Ok(server) => {
+            server.dispose(1000)
+            false
+        },
+        .Err(_) => true,
+    }
+}
+
+test "transport bind refuses public bind, empty credentials and empty host allowlist" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live } {
+        let public_cfg = transport_default_config()
+        public_cfg.bind_host = "0.0.0.0"
+        assert tt_bind_refused(public_cfg, tt_credentials())
+        let lan_cfg = transport_default_config()
+        lan_cfg.bind_host = "192.168.1.10"
+        assert tt_bind_refused(lan_cfg, tt_credentials())
+        assert tt_bind_refused(transport_default_config(), Vec.new<TransportCredential>())
+        let no_hosts = transport_default_config()
+        no_hosts.allowed_hosts = Vec.new<str>()
+        assert tt_bind_refused(no_hosts, tt_credentials())
+        assert transport_credential(
+            "short", principal("ana", "sess-ana"),
+        ) is .Err
+        assert transport_credential(
+            "has space in token value", principal("ana", "sess-ana"),
+        ) is .Err
+        let dup = Vec.new<TransportCredential>()
+        dup.push(tt_credential("dup-token-0123456789abcdef", "ana", []))
+        dup.push(tt_credential("dup-token-0123456789abcdef", "budi", []))
+        assert tt_bind_refused(transport_default_config(), dup)
+        // Ephemeral loopback bind works and reports a real port.
+        let server = tt_bind(transport_default_config())
+        assert server.port() > 0
+        assert server.connection_count() == 0
+        assert !server.is_closed()
+        server.dispose(1000)
+    }
+}
+
+fn tt_live_room_topic() -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let server = tt_bind(transport_default_config())
+    let port = server.port()
+    let summary = ""
+    scope {
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => tt_serve_until_idle(mut s, 2) } }
+        let ana = tt_client(
+            port, "ana-token-0123456789abcdef",
+            "ana-entropy-0123456789abcdef",
+        )
+        let budi = tt_client(
+            port, "budi-token-0123456789abcde",
+            "budi-entropy-0123456789abcde",
+        )
+        let ready_a = tt_recv_event(mut ana, "transport.ready")
+        let ready_b = tt_recv_event(mut budi, "transport.ready")
+        if ready_a.payload.is_empty() || ready_b.payload.is_empty()
+            || ready_a.payload == ready_b.payload {
+            summary = "${summary}FAIL:ready;"
+        }
+        let _ = ana.send_envelope(envelope("transport.join", "chat:42"))
+        let _ = budi.send_envelope(envelope("transport.join", "chat:42"))
+        let joined_a = tt_recv_event(mut ana, "transport.joined")
+        let joined_b = tt_recv_event(mut budi, "transport.joined")
+        if joined_a.payload != "chat:42" || joined_b.payload != "chat:42" {
+            summary = "${summary}FAIL:join;"
+        }
+        // Room traffic with a forged sender: hub stamps ana.
+        let forged = envelope_in_room("chat.message", "chat:42", "halo")
+        forged.from_user = "mallory"
+        forged.from_connection = 9999
+        let _ = ana.send_envelope(forged)
+        let got = tt_recv_event(mut budi, "chat.message")
+        if got.payload != "halo" || got.from_user != "ana"
+            || got.room != "chat:42" || got.id == 0 {
+            summary = "${summary}FAIL:room-${got.from_user}-${got.payload};"
+        }
+        // Topic traffic.
+        let _ = budi.send_envelope(
+            envelope("transport.subscribe", "chat.#"),
+        )
+        let sub = tt_recv_event(mut budi, "transport.subscribed")
+        if sub.payload != "chat.#" {
+            summary = "${summary}FAIL:subscribe;"
+        }
+        let _ = ana.send_envelope(envelope_on_topic(
+            "chat.note", "chat.42.messages", "topic-halo",
+        ))
+        let note = tt_recv_event(mut budi, "chat.note")
+        if note.payload != "topic-halo" || note.from_user != "ana"
+            || note.topic != "chat.42.messages" {
+            summary = "${summary}FAIL:topic-${note.payload};"
+        }
+        ana.close()
+        budi.close()
+        let stats = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose(tt_now_ms())
+        if stats.handshakes_ok != 2 || stats.auth_refused != 0
+            || stats.messages_in < 5 || stats.messages_out < 5
+            || stats.bytes_in == 0 || stats.bytes_out == 0 {
+            summary = "${summary}FAIL:stats-hs${stats.handshakes_ok}-in${stats.messages_in}-out${stats.messages_out};"
+        }
+    }
+    if summary.is_empty() { "ok:live-room-topic" } else { summary }
+}
+
+test "live loopback websocket room and topic delivery" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let summary = try {
+            with_timeout(std.time.seconds(30)) { tt_live_room_topic() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-live;" }
+        assert summary == "ok:live-room-topic"
+    }
+}
+
+fn tt_unauthorized() -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let server = tt_bind(transport_default_config())
+    let port = server.port()
+    let summary = ""
+    scope {
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => tt_serve_until_idle(mut s, 2) } }
+        let budi = tt_client(
+            port, "budi-token-0123456789abcde",
+            "budi-entropy-0123456789abcde",
+        )
+        let eve = tt_client(
+            port, "eve-token-0123456789abcdef",
+            "eve-entropy-0123456789abcdef",
+        )
+        let _ = tt_recv_event(mut budi, "transport.ready")
+        let _ = tt_recv_event(mut eve, "transport.ready")
+        let _ = budi.send_envelope(envelope("transport.join", "chat:42"))
+        let _ = tt_recv_event(mut budi, "transport.joined")
+        // Eve has no scopes: join and publish are default-denied and
+        // nothing reaches the room.
+        let _ = eve.send_envelope(envelope("transport.join", "chat:42"))
+        let err1 = tt_recv_event(mut eve, "transport.error")
+        if err1.payload != "refused" {
+            summary = "${summary}FAIL:eve-join-${err1.payload};"
+        }
+        let _ = eve.send_envelope(envelope_on_topic(
+            "chat.note", "chat.42.messages", "injected",
+        ))
+        let err2 = tt_recv_event(mut eve, "transport.error")
+        if err2.payload != "refused" {
+            summary = "${summary}FAIL:eve-publish-${err2.payload};"
+        }
+        let _ = eve.send_envelope(envelope_in_room(
+            "chat.message", "chat:42", "injected",
+        ))
+        let err3 = tt_recv_event(mut eve, "transport.error")
+        if err3.payload != "refused" {
+            summary = "${summary}FAIL:eve-room-${err3.payload};"
+        }
+        // Budi receives none of it.
+        let leaked = match budi.recv_text(300) {
+            .Ok(v) => v ?? "",
+            .Err(_) => "closed",
+        }
+        if !leaked.is_empty() {
+            summary = "${summary}FAIL:leaked-${leaked};"
+        }
+        budi.close()
+        eve.close()
+        let stats = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose(tt_now_ms())
+        if stats.messages_refused < 3 {
+            summary = "${summary}FAIL:refused-count-${stats.messages_refused};"
+        }
+    }
+    if summary.is_empty() { "ok:unauthorized" } else { summary }
+}
+
+test "live loopback unauthorized client is default-denied" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let summary = try {
+            with_timeout(std.time.seconds(30)) { tt_unauthorized() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-unauth;" }
+        assert summary == "ok:unauthorized"
+    }
+}
+
+
+fn tt_serve_adversarial(
+    mut server: TransportServer,
+) -> TransportStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    loop {
+        if rounds >= 1500 { break }
+        let _ = server.poll_once(10, tt_now_ms())
+        rounds = rounds + 1
+        if server.transport_stats().accepted >= 7
+            && server.connection_count() == 0 {
+            break
+        }
+    }
+    let stats = server.transport_stats()
+    server.close(tt_now_ms())
+    stats
+}
+
+fn tt_serve_deadline(
+    mut server: TransportServer,
+) -> TransportStats needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    loop {
+        if rounds >= 1000 { break }
+        let _ = server.poll_once(10, tt_now_ms())
+        let st = server.transport_stats()
+        if st.accepted >= 1 && server.connection_count() == 0 {
+            break
+        }
+        rounds = rounds + 1
+    }
+    let stats = server.transport_stats()
+    server.close(tt_now_ms())
+    stats
+}
+
+fn tt_serve_backpressure(
+    mut server: TransportServer,
+) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let rounds: u64 = 0
+    loop {
+        if rounds >= 1000 { break }
+        let _ = server.poll_once(10, tt_now_ms())
+        if server.subscriber_count("chat.flood") >= 1 { break }
+        rounds = rounds + 1
+    }
+    let payload = ""
+    let pi: u64 = 0
+    loop {
+        if pi >= 3000 { break }
+        payload.push("x")
+        pi = pi + 1
+    }
+    let sent: u64 = 0
+    loop {
+        if sent >= 6000 { break }
+        let _ = server.publish(
+            "chat.flood", envelope("flood", payload), tt_now_ms(),
+        )
+        sent = sent + 1
+        if server.connection_count() == 0 { break }
+    }
+    let rounds2: u64 = 0
+    loop {
+        if rounds2 >= 200 { break }
+        let _ = server.poll_once(10, tt_now_ms())
+        if server.connection_count() == 0 { break }
+        rounds2 = rounds2 + 1
+    }
+    let stats = server.transport_stats()
+    let remaining = server.connection_count()
+    server.close(tt_now_ms())
+    "${stats.backpressure_closes}:${remaining}:${stats.messages_out}"
+}
+
+// ---------- raw adversarial peer ----------
+
+fn tt_raw_connect(port: u64) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let timeout: Option<std.os.Timespec> = .Some(std.os.Timespec {
+        sec: 5, nsec: 0,
+    })
+    let fd = match try std.sys.Net.connect(
+        std.sys.SocketAddr.localhost(port.to_u16()), timeout,
+    ) {
+        .Ok(v) => v,
+        .Err(_) => return .None,
+    }
+    let _ = try {
+        std.sys.Net.set_nonblocking(fd, true)?; true
+    } catch { std.sys.IoError { .. } => false }
+    .Some(move fd)
+}
+
+// Send raw bytes, read until EOF/timeout/cap, return what arrived
+// as text (lossy shapes are fine: assertions look for status lines).
+fn tt_raw_exchange(
+    port: u64, payload: Vec<u8>, wait_ms: u64,
+) -> str needs { std.sys.Net, std.sys.Clock } {
+    let fd = match tt_raw_connect(port) {
+        .Some(v) => v,
+        .None => return "FAIL:connect",
+    }
+    if !rt_send_all_deadline(fd, payload, 5000) {
+        rt_close_fd(move fd)
+        return "FAIL:send"
+    }
+    let inbound = Vec.new<u8>()
+    let start = tt_now_ms()
+    loop {
+        if inbound.len() > 65536 { break }
+        let step = rt_read_some(fd, mut inbound, 16384)
+        if step.1 != 0 { break }
+        if step.0 == 0 {
+            if tt_now_ms() - start >= wait_ms { break }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    rt_close_fd(move fd)
+    // Lossy view: frame header bytes become '.', text stays readable.
+    let out = Vec.new<u8>()
+    for b in inbound {
+        if (b >= 32 && b <= 126) || b == 10 || b == 13 {
+            out.push(b)
+        } else {
+            out.push(46)
+        }
+    }
+    rt_bytes_to_str(out) ?? "binary-response"
+}
+
+fn tt_head(port: u64, extra: str) -> Vec<u8> {
+    std.bytes.of_str(
+        "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${extra}\r\n",
+    )
+}
+
+fn tt_adversarial() -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let cfg = transport_default_config()
+    cfg.allowed_origins = ["https://app.example.com"]
+    let server = tt_bind(cfg)
+    let port = server.port()
+    let summary = ""
+    scope {
+        // Serve a bounded number of rounds; raw peers come and go.
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => tt_serve_adversarial(mut s) } }
+        // 1. No auth at all -> 401, never 101.
+        let r1 = tt_raw_exchange(port, tt_head(port, "Origin: https://app.example.com\r\n"), 2000)
+        if !r1.contains("401") || r1.contains("101") {
+            summary = "${summary}FAIL:noauth-${r1};"
+        }
+        // 2. Wrong token -> 401.
+        let r2 = tt_raw_exchange(port, tt_head(port, "Origin: https://app.example.com\r\nAuthorization: Bearer wrong-token-0123456789ab\r\n"), 2000)
+        if !r2.contains("401") || r2.contains("101") {
+            summary = "${summary}FAIL:wrongtoken;"
+        }
+        // 3. Duplicate Authorization -> refused, never 101.
+        let r3 = tt_raw_exchange(port, tt_head(port, "Origin: https://app.example.com\r\nAuthorization: Bearer ana-token-0123456789abcdef\r\nAuthorization: Bearer ana-token-0123456789abcdef\r\n"), 2000)
+        if r3.contains("101") {
+            summary = "${summary}FAIL:dupauth-101;"
+        }
+        // 4. Evil Origin with a valid token -> refused (CSWSH).
+        let r4 = tt_raw_exchange(port, tt_head(port, "Origin: https://evil.example.com\r\nAuthorization: Bearer ana-token-0123456789abcdef\r\n"), 2000)
+        if r4.contains("101") {
+            summary = "${summary}FAIL:evil-origin-101;"
+        }
+        // 5. Missing Origin when an allowlist is configured.
+        let r5 = tt_raw_exchange(port, tt_head(port, "Authorization: Bearer ana-token-0123456789abcdef\r\n"), 2000)
+        if r5.contains("101") {
+            summary = "${summary}FAIL:no-origin-101;"
+        }
+        // 6. Valid handshake, then an UNMASKED client frame ->
+        // protocol close, no delivery.
+        let good = tt_head(port, "Origin: https://app.example.com\r\nAuthorization: Bearer ana-token-0123456789abcdef\r\n")
+        for b in ws_encode_text(encode_envelope(
+            envelope("transport.join", "chat:42"),
+        )) { good.push(b) }
+        let r6 = tt_raw_exchange(port, good, 2000)
+        if !r6.contains("101") {
+            summary = "${summary}FAIL:valid-handshake;"
+        }
+        if r6.contains("transport.joined") {
+            summary = "${summary}FAIL:unmasked-joined;"
+        }
+        // 7. Oversized handshake head with no terminator -> closed
+        // without 101 (inbound cap / head cap fail-closed).
+        let huge = Vec.new<u8>()
+        let i: u64 = 0
+        loop {
+            if i >= 40000 { break }
+            huge.push(65)
+            i = i + 1
+        }
+        let r7 = tt_raw_exchange(port, huge, 2000)
+        if r7.contains("101") {
+            summary = "${summary}FAIL:huge-head-101;"
+        }
+        let stats = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose(tt_now_ms())
+        if stats.handshakes_ok != 1 || stats.auth_refused < 2
+            || stats.handshakes_refused < 5
+            || stats.protocol_errors < 1 {
+            summary = "${summary}FAIL:adv-stats-ok${stats.handshakes_ok}-auth${stats.auth_refused}-ref${stats.handshakes_refused}-proto${stats.protocol_errors};"
+        }
+    }
+    if summary.is_empty() { "ok:adversarial" } else { summary }
+}
+
+test "live loopback adversarial handshakes and frames fail closed" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let summary = try {
+            with_timeout(std.time.seconds(60)) { tt_adversarial() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-adv;" }
+        assert summary == "ok:adversarial"
+    }
+}
+
+fn tt_backpressure() -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let cfg = transport_default_config()
+    cfg.max_outbound_bytes = 4096
+    let server = tt_bind(cfg)
+    let port = server.port()
+    let summary = ""
+    scope {
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => tt_serve_backpressure(mut s) } }
+        let budi = tt_client(
+            port, "budi-token-0123456789abcde",
+            "budi-entropy-0123456789abcde",
+        )
+        let _ = tt_recv_event(mut budi, "transport.ready")
+        // Budi's scopes cover chat.# only; use a chat topic instead.
+        let _ = budi.send_envelope(
+            envelope("transport.subscribe", "chat.#"),
+        )
+        let _ = tt_recv_event(mut budi, "transport.subscribed")
+        // Never read again until the flood is over.
+        std.sys.Clock.sleep(std.time.seconds(3))
+        let closed = false
+        let tries: u64 = 0
+        loop {
+            if tries >= 5000 { break }
+            tries = tries + 1
+            match budi.recv_text(500) {
+                .Ok(v) => {
+                    if v is .None { break }
+                },
+                .Err(_) => {
+                    closed = true
+                    break
+                },
+            }
+        }
+        if !closed {
+            summary = "${summary}FAIL:slow-consumer-not-closed;"
+        }
+        budi.close()
+        let report = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose(tt_now_ms())
+        summary = "${summary}report=${report};"
+    }
+    summary
+}
+
+test "live loopback slow consumer backpressure closes fail-closed" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let summary = try {
+            with_timeout(std.time.seconds(60)) { tt_backpressure() }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-bp;" }
+        assert !summary.contains("FAIL:slow-consumer-not-closed")
+        // report=<backpressure_closes>:<remaining>:<messages_out>
+        assert summary.contains("report=")
+        assert !summary.contains("report=0:")
+        assert summary.contains(":0:")
+    }
+}
+
+fn tt_capacity_and_deadline() -> str
+    needs {
+        std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks,
+    }
+{
+    let cfg = transport_default_config()
+    cfg.max_connections = 1
+    cfg.handshake_timeout_ms = 300
+    let server = tt_bind(cfg)
+    let port = server.port()
+    let summary = ""
+    scope {
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => tt_serve_until_idle(mut s, 1) } }
+        let ana = tt_client(
+            port, "ana-token-0123456789abcdef",
+            "ana-entropy-0123456789abcdef",
+        )
+        let _ = tt_recv_event(mut ana, "transport.ready")
+        // Second connection at capacity: accepted then closed.
+        let r = tt_raw_exchange(
+            port,
+            tt_head(port, "Authorization: Bearer budi-token-0123456789abcde\r\n"),
+            2000,
+        )
+        if r.contains("101") {
+            summary = "${summary}FAIL:over-capacity-101;"
+        }
+        ana.close()
+        let stats = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose(tt_now_ms())
+        if stats.refused_over_capacity < 1 {
+            summary = "${summary}FAIL:capacity-count-${stats.refused_over_capacity};"
+        }
+    }
+    // Handshake deadline: partial head, then silence -> reaped.
+    let cfg2 = transport_default_config()
+    cfg2.handshake_timeout_ms = 300
+    let server2 = tt_bind(cfg2)
+    let port2 = server2.port()
+    scope {
+        let boxed2 = std.sync.Mutex.new(move server2)
+        let serving2 = fork { boxed2.with { mut s => tt_serve_deadline(mut s) } }
+        let r2 = tt_raw_exchange(
+            port2, std.bytes.of_str("GET /ws HTTP/1.1\r\nHost: x"),
+            3000,
+        )
+        if r2.contains("101") {
+            summary = "${summary}FAIL:partial-head-101;"
+        }
+        let stats2 = std.tasks.Task.join_ok(move serving2)
+        std.sync.Mutex.into_inner(move boxed2).dispose(tt_now_ms())
+        if stats2.deadline_closes < 1 {
+            summary = "${summary}FAIL:deadline-count-${stats2.deadline_closes};"
+        }
+    }
+    if summary.is_empty() { "ok:capacity-deadline" } else { summary }
+}
+
+test "live loopback capacity and handshake deadline fail closed" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live,
+        std.tasks.PoolTasks,
+    } {
+        let summary = try {
+            with_timeout(std.time.seconds(60)) {
+                tt_capacity_and_deadline()
+            }
+        } catch { std.tasks.Timeout { .. } => "FAIL:deadline-cap;" }
+        assert summary == "ok:capacity-deadline"
+    }
+}

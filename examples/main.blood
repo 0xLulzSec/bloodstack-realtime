@@ -176,10 +176,16 @@ fn bench() needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     std.sys.Stdio.write_out("bench ok\n")?
 }
 
-pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio, std.sys.Net, std.sys.Poll } fails { std.sys.IoError } {
     for arg in std.os.args() {
         if arg == "bench" {
             bench()?
+            return
+        }
+        if arg == "transport" {
+            provide { std.tasks.PoolTasks } {
+                std.sys.Stdio.write_out("${transport_demo()}\n")?
+            }
             return
         }
     }
@@ -271,4 +277,80 @@ pub fn main() needs { std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sy
     std.sys.Stdio.write_out("expired=${expired.len()} remaining=${hub.connection_count()} presence=${hub.online_users("chat:42").len()}\n")?
     let stats = hub.stats()
     std.sys.Stdio.write_out("stats sends=${stats.sends} queued=${stats.queued_total} dropped=${stats.dropped_total} expired=${stats.expired_total}\n")?
+}
+
+
+// Live loopback transport demo: a real TCP listener + WebSocket
+// handshake/frames (transport.blood), two authenticated clients, a
+// room join and a room message delivered over the socket.
+// Run: cd examples && blood run -- transport
+fn transport_demo() -> str needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.tasks.Tasks } {
+    let creds = Vec.new<TransportCredential>()
+    let ana_cred = match transport_credential("ana-token-0123456789abcdef", principal_with_scopes(principal("ana", "sess-ana"), ["join:chat:42", "subscribe:chat.#", "publish:chat.#"])) {
+        .Ok(v) => v,
+        .Err(m) => return "transport credential refused: ${m}",
+    }
+    creds.push(ana_cred)
+    let budi_cred = match transport_credential("budi-token-0123456789abcde", principal_with_scopes(principal("budi", "sess-budi"), ["join:chat:42", "subscribe:chat.#", "publish:chat.#"])) {
+        .Ok(v) => v,
+        .Err(m) => return "transport credential refused: ${m}",
+    }
+    creds.push(budi_cred)
+    let server = match TransportServer.bind(transport_default_config(), Hub.new(), creds) {
+        .Ok(v) => v,
+        .Err(m) => return "transport bind refused: ${m}",
+    }
+    let port = server.port()
+    let out = "transport listening on 127.0.0.1:${port}\n"
+    scope {
+        let boxed = std.sync.Mutex.new(move server)
+        let serving = fork { boxed.with { mut s => s.serve_for(4000) } }
+        let ana_r = ws_client_connect_loopback(port, "/ws", "127.0.0.1:${port}", "ana-token-0123456789abcdef", "", std.bytes.of_str("ana-entropy-0123456789abcdef"))
+        let budi_r = ws_client_connect_loopback(port, "/ws", "127.0.0.1:${port}", "budi-token-0123456789abcde", "", std.bytes.of_str("budi-entropy-0123456789abcde"))
+        match ana_r {
+            .Err(m) => {
+                out.push("ana connect refused: ${m}\n")
+                match budi_r {
+                    .Ok(b) => b.close(),
+                    .Err(_) => (),
+                }
+            },
+            .Ok(ana) => match budi_r {
+                .Err(m) => {
+                    out.push("budi connect refused: ${m}\n")
+                    ana.close()
+                },
+                .Ok(budi) => {
+                    let _ = ana.send_envelope(envelope("transport.join", "chat:42"))
+                    let _ = budi.send_envelope(envelope("transport.join", "chat:42"))
+                    std.sys.Clock.sleep(std.time.millis(200))
+                    let _ = ana.send_envelope(envelope_in_room("chat.message", "chat:42", "halo lewat socket"))
+                    let tries: u64 = 0
+                    loop {
+                        if tries >= 20 { break }
+                        tries = tries + 1
+                        let text = match budi.recv_text(2000) {
+                            .Ok(v) => v ?? "",
+                            .Err(_) => "",
+                        }
+                        if text.is_empty() { break }
+                        let env = match decode_envelope(text) {
+                            .Ok(v) => v,
+                            .Err(_) => envelope("", ""),
+                        }
+                        if env.event == "chat.message" {
+                            out.push("budi received event=${env.event} from=${env.from_user} payload=${env.payload}\n")
+                            break
+                        }
+                    }
+                    ana.close()
+                    budi.close()
+                },
+            },
+        }
+        let stats = std.tasks.Task.join_ok(move serving)
+        std.sync.Mutex.into_inner(move boxed).dispose((std.sys.Clock.wall().ns / 1000000).to_u64())
+        out.push("transport handshakes=${stats.handshakes_ok} messages_in=${stats.messages_in} messages_out=${stats.messages_out}")
+    }
+    out
 }

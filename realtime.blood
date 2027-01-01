@@ -7,7 +7,9 @@ namespace bloodstack_realtime
 // the caller owns sockets (or any other transport), feeds inbound events
 // in, and drains each connection's outbox to write to the wire. The
 // companion ws.blood codec turns envelopes into RFC 6455 frames and back,
-// but nothing in this file depends on WebSocket.
+// but nothing in this file depends on WebSocket. transport.blood is
+// the bundled real-socket layer (loopback TCP/WebSocket) for callers
+// who do not want to own that loop themselves.
 //
 // Time is explicit: every operation that needs it takes `now_ms`
 // (milliseconds, any epoch the caller chooses), so heartbeat, presence

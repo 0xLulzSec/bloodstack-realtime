@@ -4,17 +4,19 @@ A realtime rooms / presence / pub-sub core with heartbeat, bounded
 per-connection outboxes and four backpressure policies, default-deny
 principal/scope authorization, ack-tracked delivery, reconnect/resume
 with replay, per-connection rate limiting, an RFC 6455 WebSocket frame
-codec with a fail-closed, Origin-allowlisted opening handshake, and a
-Server-Sent Events codec — in **pure Blood Lang**, with no FFI and no
-dependencies.
+codec with a fail-closed, Origin-allowlisted opening handshake, a
+Server-Sent Events codec, and a real loopback TCP/WebSocket socket
+transport — in **pure Blood Lang**, with no FFI and no dependencies.
 
 The core is **transport-agnostic**: the `Hub` owns connection, room,
 presence and subscription state and a bounded outbound queue per
-connection, and performs no I/O. The caller owns sockets (or any other
-transport), feeds inbound events in, drains each connection's outbox
-to write to the wire, and uses the bundled WebSocket codec to turn
-envelopes into frames and back. The same hub works unchanged behind
-WebSocket, raw TCP, an in-process channel or a test harness.
+connection, and performs no I/O. `transport.blood` is the socket
+layer on top of it: a non-blocking TCP listener on loopback, one
+`std.sys.Poll` readiness queue, the strict opening handshake with
+bearer-credential authentication, masked client frames in, hub
+outboxes drained onto the wire as server frames, and fail-closed
+backpressure (below). The same hub also works unchanged behind your
+own WebSocket/raw-TCP loop, an in-process channel or a test harness.
 
 Time is explicit: every operation that needs it takes `now_ms`
 (milliseconds, any epoch the caller chooses), so heartbeat, presence
@@ -24,7 +26,7 @@ source, and a wall-clock step backwards is clamped, not obeyed.
 
 ## Install
 
-No release tag exists yet for this package (local development version 0.1.0), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
+No release tag exists yet for this package (local development version 0.1.1), so there is no pinned `blood pkg add github:…@vX.Y.Z` install to copy today. Clone the repository next to your project and vendor it as a path dependency in `package.blood`:
 
 ```blood
 Dep { name: "bloodstack_realtime", source: .Path { path: "../bloodstack-realtime" }, caps: [] }
@@ -38,7 +40,7 @@ toolchain):
 ```blood
 Workspace {
     members: ["app", "bloodstack-realtime"]
-    toolchain: "0.0.28"
+    toolchain: "0.0.29"
 }
 ```
 
@@ -558,9 +560,81 @@ verified `Principal` before streaming. `EventSource` cannot set
 or a header-capable fetch client with a short-lived token; never put
 a long-lived token in the URL query string.
 
+## Socket transport (TCP/WebSocket, loopback)
+
+`transport.blood` runs the hub on real sockets. It binds **loopback
+only** (`127.0.0.1`, `localhost` or `::1`; port `0` = ephemeral,
+read back with `TransportServer.port()`): this package performs no
+TLS and the handshake carries a bearer credential, so a wildcard or
+public bind is refused fail-closed instead of exposing that
+credential in plaintext — terminate TLS in a proxy in front of the
+loopback listener for remote clients. There is no unauthenticated
+mode: `TransportServer.bind(cfg, hub, credentials)` requires at
+least one `transport_credential(token, principal)` (only the
+token's SHA-256 digest is kept), a handshake must present exactly
+one `Authorization: Bearer <token>` header, and only that
+credential's verified `Principal` is connected. Origin/Host checks
+are the strict codec form (an empty `allowed_hosts` is refused at
+bind time).
+
+```blood
+let cfg = transport_default_config()   // 127.0.0.1:0, strict hosts
+cfg.allowed_origins = ["https://app.example.com"]
+let creds = Vec.new<TransportCredential>()
+creds.push(transport_credential(
+    "ana-token-from-your-secret-store",
+    principal_with_scopes(
+        principal("ana", "sess-ana"),
+        ["join:chat:42", "subscribe:chat.#", "publish:chat.#"],
+    ),
+).ok() ?? TransportCredential {
+    token_hash: "", principal: principal("", ""),
+})
+let server = TransportServer.bind(cfg, Hub.new(), creds)  // Result
+// Drive it: poll_once(timeout_ms, now_ms) services ready sockets,
+// reaps handshake/idle deadlines, sweeps hub heartbeat expiry, sends
+// due pings and flushes outboxes. serve_for(duration_ms) is the
+// wall-clock convenience loop. publish()/broadcast_room() are the
+// trusted server sends; both flush to sockets immediately.
+```
+
+Client protocol: after the `101`, the server sends a
+`transport.ready` envelope (payload = hub connection id). Clients
+send envelope JSON as masked text frames: control events
+`transport.join` / `transport.subscribe` / `transport.leave` /
+`transport.unsubscribe` (payload = room/pattern, answered by
+`transport.joined` etc. or a bounded `transport.error`), room
+traffic as an envelope with `room` set (routed through
+`broadcast_room_except`: membership required, sender hub-stamped),
+and topic traffic with `topic` set (through `publish_from`: publish
+scope required, sender hub-stamped). `ws_client_connect_loopback`
+plus `WsClient.send_envelope` / `recv_text` / `close` is the
+matching real-socket client (caller supplies >= 16 bytes of CSPRNG
+entropy for the handshake key and per-frame mask keys).
+
+Backpressure is fail-closed at the socket layer too: handshake head,
+inbound frame buffer, reassembled message, per-connection unsent
+outbound bytes (`max_outbound_bytes`), connection count, accepts and
+messages per poll round, and handshake/idle deadlines are all
+capped (zero in `TransportConfig` selects the default, oversized
+values clamp to ceilings). An envelope is only taken from a hub
+outbox when its whole frame fits the connection's remaining
+outbound cap; a slow consumer that crosses the cap — or one a hub
+`Delivery` lists in `disconnected` — has its socket closed and is
+counted in `TransportStats` (`backpressure_closes`,
+`refused_over_capacity`, `deadline_closes`, `protocol_errors`,
+`auth_refused`, …). Bytes are never silently dropped to make room,
+and a partial write keeps its remainder until the socket is
+writable again. Live loopback tests (including a raw-socket
+adversarial peer: no/wrong/duplicate auth, evil/missing Origin,
+unmasked frames, oversized heads) prove this against real sockets;
+see `transport_tests.blood` and `cd examples && blood run --
+transport`.
+
 ## Putting it together
 
-A WebSocket server loop around the hub looks like this: validate the
+With `transport.blood` (above) that loop is provided. Writing your
+own around the hub looks like this: validate the
 upgrade with `ws_check_upgrade_request(head, ["https://app.example.com"], ["api.example.com"])`
 (Origin allowlist first, before any `101`), authenticate the request
 (cookie/Bearer from the raw head) in your auth layer, answer with
@@ -620,12 +694,19 @@ stats sends=2 queued=2 dropped=0 expired=1
 
 ```bash
 blood check
-blood test --release    # 162 tests
+blood test --release    # 168 tests
 cd examples && blood run     # example above
+cd examples && blood run -- transport   # live loopback socket demo
 cd examples && blood run --release -- bench   # 10k-connection benchmark
 ```
 
-The core tests cover principal/scope authorization (default-deny,
+The transport tests run a real loopback TCP/WebSocket server and
+clients (room + topic delivery with forged-sender stamping,
+default-denied unauthorized client, raw-socket adversarial
+handshakes/frames, slow-consumer backpressure close at the outbound
+cap, over-capacity refusal and handshake-deadline reaping) plus bind
+refusals (public bind, empty credentials, empty Host allowlist,
+duplicate/short tokens). The core tests cover principal/scope authorization (default-deny,
 tenant isolation, subscribe-cannot-widen, forged-sender stamping,
 expiry and session revocation), connection ids and limits, room
 create/join/leave/capacity/close, presence aggregation across devices
@@ -676,7 +757,7 @@ and hub enforcement, future-cursor resync, strict Host allowlisting,
 fragmentation control-flood/deadline/cap ceilings, compression-offer
 non-negotiation, and Last-Event-ID spoof shapes.
 
-Requires Blood 0.0.28+. Blood is pre-alpha; APIs may change with the language.
+Requires Blood 0.0.29+. Blood is pre-alpha; APIs may change with the language.
 
 ## License
 
