@@ -1,7 +1,7 @@
 /// Runnable example for bloodstack_realtime; not part of the library.
 Package {
     name: "bloodstack_realtime_example"
-    version: "0.1.0"
+    version: "0.1.1"
     entry: "bloodstack_realtime.main"
     caps: [.Clock, .Env, .Stdio]
     deps: [
